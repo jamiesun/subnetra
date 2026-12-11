@@ -33,6 +33,21 @@ subnetra status                      # confirm peers online, auth_or_invalid fla
 > Keep the previous binary around for an instant rollback, and watch
 > `auth_or_invalid` as your partition alarm during the rollout.
 
+## Rolling upgrade from 0.9.0
+
+The new implementation still emits wire v1, with the same keys, data framing
+and keepalive. Upgrade either end first with the original configs and their
+matching `obfuscate` setting; confirm a bidirectional management transfer after
+restarts. A malformed keepalive with a nonempty body is no longer accepted.
+
+The **config** boundary is different: a 0.9.0 hub rejects peer entries without
+numeric endpoints. Save the original binary, configs/keys and policy snapshots;
+only remove hub endpoint seeds after upgrading that hub. If rolling back a
+receive-first hub, restore its explicit-endpoint config along with the old binary
+(and reapply the host network plan after restart). The offline inventory tool can
+also render explicit seeds with `legacy_endpoints`; see
+[Management Network Inventory](../configuration/management-inventory.md).
+
 ## Key rotation runbook
 
 PSKs are per link. To rotate one link's key without a flag day, exploit that each

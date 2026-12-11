@@ -37,6 +37,8 @@ detect it. PSKs and derived keys are **never** printed.
 | `udp: auth_or_invalid` | PSK/epoch or wire format does not match | PSK mismatch, key-rotation skew, clock/epoch issue, or a wire-breaking version gap |
 | `udp: spoof` | A peer sent an inner source **outside** its `allowed_src` | Misconfigured `allowed_src`, or actual spoofing |
 | `udp: no_route` / `tun: no_route` | No policy rule matches the destination | Missing forward rule / role derivation |
+| `udp: no_endpoint` / `tun: no_endpoint` | A routed target has no known UDP address yet; packet was not buffered | A receive-first hub is waiting for that spoke's first valid data packet or keepalive |
+| `udp: scan_budget` | A masked header needed a full-registry scan after the current drain's budget ran out | Many packets from unknown or changed endpoints; established endpoints can still use a single key trial |
 | `udp: no_reflect` | Hub avoided sending a packet back to its source | Normal guard; not an error |
 | `tun: not_ipv4` | A non-IPv4 frame appeared on the TUN | IPv6 or other traffic hitting the L3 device |
 | `*: oversized` | Packet exceeds the safe MTU | Lower `local_tun_mtu` / add an MSS clamp |
@@ -68,6 +70,7 @@ subnetra status --json | jq .
     {
       "id": 2,
       "endpoint": "203.0.113.7:51822",
+      "endpoint_known": true,            // false + empty endpoint while waiting
       "name": "bj-office-gw",            // optional operator label ("" when unset)
       "allowed_src": "10.66.0.2/32",
       "last_seen_age_seconds": 5,        // null if the peer has never authenticated
@@ -80,6 +83,9 @@ subnetra status --json | jq .
 
 - `online` / `last_seen_age_seconds` give a per-peer heartbeat (the freshness window
   is ~90 s — long enough to tolerate a few missed keepalives without flapping).
+- A hub waiting for a spoke displays `endpoint=pending` in text, or an empty
+  `endpoint` with `endpoint_known: false` in JSON. Older builds omit the boolean.
+  A known address may be a configured seed, not proof of successful traffic.
 - `counters` carries **every** counter from the human view, so a scrape never misses
   a field.
 - Pin `schema_version` in your monitor; it increments only on a breaking change.

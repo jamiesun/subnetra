@@ -58,6 +58,10 @@ sudo install -m 0755 zig-out/bin/subnetra  /usr/local/bin/subnetra
 
 ## 2. Provision per-node config and secrets
 
+For a fresh management-only overlay, start with the [offline inventory](../docs-site/en/src/configuration/management-inventory.md)
+instead of hand-copying keys. The following manual setup works with v1 hubs that
+still require explicit endpoints.
+
 Each **link** between the Hub and a Spoke has its **own** private PSK (a single
 shared mesh key is rejected). Generate one 32-byte key per link:
 
@@ -374,6 +378,7 @@ a climbing `auth_or_invalid` drop counter.
 
 | Boundary | Wire compatible? | Notes |
 |---|---|---|
+| `v0.9.0` ↔ management-overlay build | Yes, v1 | Keep existing keys and matching `obfuscate`. Upgrade with original configs first. An old hub cannot load a receive-first config: restore explicit endpoint seeds with its binary when rolling back. |
 | `v0.5.0` ↔ `v0.5.1` | ✅ Yes | Identical key schedule (`subnetra-v1-*`) and 20-byte header; `wire_version = 1`. Upgrade nodes in any order. |
 | `v0.5.1` ↔ current `main` (post-#96 keepalive) | ✅ Yes | `KEEPALIVE` (`flags` bit 0) is additive and did **not** bump `wire_version`; an older node simply drops keepalives, and the data path is unchanged. |
 | `≤ v0.4.x` ↔ `≥ v0.5.0` | ❌ **No — hard break** | v0.5.0 renamed the HKDF crypto label `btunnel-v1-*` → `subnetra-v1-*` (the project rename, #82). Derived link/session keys differ, so **every** cross-version datagram fails AEAD auth. The `version` byte is still `1` on both sides, so the header check cannot see it — the only symptom is the `auth_or_invalid` drop counter climbing. |

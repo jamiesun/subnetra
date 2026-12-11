@@ -39,6 +39,8 @@ In that mode every missing prerequisite is a **hard failure** (not a skip):
 | `ip` (iproute2)    | namespaces, links, addresses, routes             | distro package `iproute2` |
 | `tcpdump`          | proves on-wire encryption (no plaintext leak)    | distro package `tcpdump` |
 | `ping` (iputils)   | drives end-to-end delivery + RCU hot-update test | distro package `iputils-ping` |
+| `nft` (nftables)   | source NAT in the isolated management-overlay test | distro package `nftables` |
+| `python3`          | validates provisioning permissions, status and recovery samples | distro package `python3` |
 | `zig` 0.16.0       | native + foreign cross-build                     | pinned tarball (see workflows) |
 
 A privileged container is the simplest way to get all of this:
@@ -65,6 +67,11 @@ Run in order; any failure aborts the whole gate:
    A second scenario proves a `role`-based config derives the full policy with
    zero runtime `subnetra` injection (issue #21).
 
+6. **Management overlay** — generate three configs, verify owner/non-owner access,
+   role-only delivery through NAT, MTU boundaries and recovery after remap, outage
+   and restart. Set `SUBNETRA_V090_DAEMON` to a prior binary for mixed-version and
+   rollback checks in the same topology. See [validation](management-overlay-validation.md).
+
 ## Evidence
 
 On success the harness prints a machine-readable evidence block and, under
@@ -83,6 +90,7 @@ foreign_static=yes
 size_budget_bytes=524288
 unit_tests=pass
 netns_e2e=pass
+management_overlay=pass
 ```
 
 `netns_e2e=pass` is mandatory for a release. If it is anything else (including

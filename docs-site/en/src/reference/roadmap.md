@@ -15,8 +15,16 @@ handshake-free tunnel with:
 - a single-threaded reactor (Linux `epoll` / macOS `poll(2)`),
 - a normative [wire protocol](wire-protocol.md) pinned by known-answer vectors.
 
-See the [development status table](https://github.com/jamiesun/subnetra#-development-status)
-for module-by-module progress.
+See [Development](../project/development.md) for the module layout and test harness.
+
+## 0.10.0 — wire-v1 management overlay
+
+The [management overlay design](https://github.com/jamiesun/subnetra/blob/main/docs/next-release-plan.md)
+keeps the existing wire format and separates the v1 codec from socket I/O. The
+[management inventory](../configuration/management-inventory.md) generates linked
+node configs and lets a hub learn preconfigured peers without endpoint seeds.
+See [rolling upgrade](../operations/upgrade.md#rolling-upgrade-from-090) for the
+configuration boundary and rollback. v2 recovery modes remain unapproved.
 
 ## v2 — reserved interface points only
 
@@ -25,7 +33,7 @@ They are **design-only** today — the branches return `error.NotImplemented` an
 code is authorized until the maintainer signs off on the design RFC
 ([`docs/v2-reliability-rfc.md`](https://github.com/jamiesun/subnetra/blob/main/docs/v2-reliability-rfc.md)):
 
-| Mode | Idea | Inner MTU |
+| Mode | Idea | Reserved inner MTU (not a path guarantee) |
 |---|---|---|
 | `kcp_arq` | Arena-based selective-repeat ARQ to absorb small, sporadic leased-line loss (no `ikcp.c` — in-house) | 1428 |
 | `fec_xor` | Forward error correction (naïve 4:1 XOR is known to be inadequate; the real design must do better) | 1428 |
@@ -93,9 +101,9 @@ README carry the rules and a link, never a copy.
 > framework, directory layout, or test style. Evidence cells point at real test
 > paths; a missing test is recorded as an explicit `❌ gap`, never invented.
 
-**Role note:** Subnetra has no in-product user accounts. Its only permission
-surface is the `0600` UDS control socket, so "two roles" maps to **socket owner
-vs. any other principal**.
+**Role note:** Subnetra has no in-product user accounts. The permission checks
+compare the **owner with another local principal** for the `0600` UDS control
+socket and for the offline generator's private state and node files.
 
 The primary E2E harness is [`test/integration/run.sh`](https://github.com/jamiesun/subnetra/blob/main/test/integration/run.sh)
 (3-node netns hub-and-spoke star), run by the CI `integration` job on every PR
@@ -107,7 +115,8 @@ and by the release gate (where a SKIP is a hard failure).
 | Transport security (per-link keys, anti-replay, silent-drop stealth) | High | ✅ on-wire encryption proven by capture (plaintext marker absent on underlay) | ✅ junk + forged datagrams: zero replies on the wire, daemon survives | n/a | n/a — the verdict path is read-only (drop); nothing to roll back | `test/integration/run.sh` (active-probe), `src/crypto.zig`, `src/protocol_vectors.zig` + `tests/protocol-vectors.json` |
 | Policy engine & zero-downtime route updates (RCU) | High (mutates live routing state) | ✅ rule injected mid-stream, 20/20 pings delivered | ✅ malformed control datagram is rejected | Partial — `0600` socket binding asserted (`src/uds.zig`, #37); a second-principal **denial** E2E is a `❌ gap` | ✅ a rejected update leaves the active tree unchanged and serving | `test/integration/run.sh` (RCU assertion), `src/uds.zig`, `src/policy.zig` |
 | Declarative config & role derivation (hub/spoke, `--check`) | Medium | ✅ role-only 3-node E2E with zero runtime policy commands (#21) | ✅ invalid configs rejected: MTU range, missing/duplicate PSK, subnet overlap, bad role shapes | n/a | n/a — validation is read-only; the daemon refuses to start | `test/integration/run.sh` (role-config), `src/config.zig` |
-| NAT traversal (keepalive + endpoint roaming relearn) | High | ✅ hub relearns a roamed spoke (`endpoint_learned` counter rises), no restart | ✅ the roam itself: traffic from a stale endpoint until relearn (#34) | n/a | ✅ end-to-end delivery resumes after the endpoint move (self-healing) | `test/integration/run.sh` (roaming), `src/config.zig` (keepalive) |
+| Offline inventory provisioning | High (writes node configs and private keys) | ✅ one inventory provisions an actual hub and two reachable management spokes without modifying default routes | ✅ duplicate site input is rejected; existing files remain byte-identical | ✅ owner renders and reads; a different uid cannot read or overwrite the private output | ✅ owner re-renders after rejection, with unchanged IDs, IPs and keys | [`test/integration/management.sh`](https://github.com/jamiesun/subnetra/blob/main/test/integration/management.sh), `tools/provision.zig` |
+| NAT traversal (receive-first peers, keepalive and endpoint roaming) | High | ✅ hub learns an endpointless branch through real source NAT and relays in both directions | ✅ pending peer receives no traffic; spoofed source and malformed keepalive do not move the return path | n/a | ✅ NAT remap, link recovery and one-sided restart resume traffic; an idle spoke relearns via keepalive | [`test/integration/management.sh`](https://github.com/jamiesun/subnetra/blob/main/test/integration/management.sh), `test/integration/run.sh`, `src/reactor.zig` |
 | Observability (status text/JSON, drop taxonomy, Prometheus exporter) | Medium | ✅ counters move for real events (`tun:no_route`, `udp:unknown_peer`, `udp:auth_or_invalid`); JSON schema versioned, secrets never serialized | ✅ `status` replies `unavailable` before bind; client reports absent daemon / timeout | Partial — same UDS `0600` note as above | n/a — read-only | `test/integration/run.sh`, `src/uds.zig`, `src/stats.zig`; `❌ gap` — `deploy/subnetra-textfile-exporter.sh` has no automated test |
 | Packaging & delivery (static ≤ 512 KB binary, container, OpenWrt / RouterOS / macOS) | Medium | ✅ static + size gates on native and foreign arch; OpenWrt procd smoke under qemu (nightly) | ✅ release gate turns any SKIP into a hard failure | n/a | n/a — build artifacts, no runtime state | `test/integration/run.sh`, `test/openwrt/run.sh`, `.github/workflows/release.yml`; macOS spoke: manual runbook `docs/macos-spoke-acceptance.md`; `❌ gap` — `deploy/routeros/` scripts verified manually only |
 

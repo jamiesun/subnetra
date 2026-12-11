@@ -383,7 +383,6 @@ fn formatEntry(e: policy.PolicyEntry, buf: []u8) []const u8 {
     };
 }
 
-
 /// Static daemon identity surfaced by `subnetra status`. Passed in from `main` so
 /// the control plane never imports `build_options` or other executable-context
 /// modules (keeps `uds` unit-testable and reusable).
@@ -394,6 +393,15 @@ pub const DaemonMeta = struct {
     tun_name: []const u8 = "?",
     local_id: u32 = 0,
 };
+
+fn formatEndpoint(buf: *[21]u8, endpoint: ?sys.sockaddr.in) []const u8 {
+    const ep = endpoint orelse return "";
+    const addr = std.mem.bigToNative(u32, ep.addr);
+    return std.fmt.bufPrint(buf, "{d}.{d}.{d}.{d}:{d}", .{
+        addr >> 24,                        (addr >> 16) & 0xff, (addr >> 8) & 0xff, addr & 0xff,
+        std.mem.bigToNative(u16, ep.port),
+    }) catch unreachable;
+}
 
 /// Render a human-readable status report into `out` from the daemon meta, the
 /// peer registry, and the data-plane counters. Pure formatting (no I/O) so it is
@@ -421,16 +429,20 @@ pub fn formatStatus(
     var i: usize = 0;
     while (i < registry.len) : (i += 1) {
         const pr = &registry.peers[i];
-        const a: u32 = std.mem.bigToNative(u32, pr.endpoint.addr);
-        const port: u16 = std.mem.bigToNative(u16, pr.endpoint.port);
+        var ep_buf: [21]u8 = undefined;
+        const endpoint = formatEndpoint(&ep_buf, pr.endpoint);
         const src: u32 = pr.allowed_src.network;
         const nm = pr.nameSlice();
         W.p(out, &len, "  id={d}", .{pr.id});
         // Optional human-readable label (observability only); absent → id only.
         if (nm.len != 0) W.p(out, &len, " name={s}", .{nm});
-        W.p(out, &len, " endpoint={d}.{d}.{d}.{d}:{d} allowed_src={d}.{d}.{d}.{d}/{d} last_seen_wall_ns={d}\n", .{
-            (a >> 24) & 0xff,   (a >> 16) & 0xff,   (a >> 8) & 0xff,   a & 0xff,   port,
-            (src >> 24) & 0xff, (src >> 16) & 0xff, (src >> 8) & 0xff, src & 0xff, pr.allowed_src.prefix,
+        W.p(out, &len, " endpoint={s} allowed_src={d}.{d}.{d}.{d}/{d} last_seen_wall_ns={d}\n", .{
+            if (endpoint.len == 0) "pending" else endpoint,
+            (src >> 24) & 0xff,
+            (src >> 16) & 0xff,
+            (src >> 8) & 0xff,
+            src & 0xff,
+            pr.allowed_src.prefix,
             pr.last_seen_wall_ns,
         });
     }
@@ -445,14 +457,15 @@ pub fn formatStatus(
     W.p(out, &len, "  endpoint_learned={d}\n", .{c.udp_endpoint_learned});
     W.p(out, &len, "  keepalive rx={d} tx={d}\n", .{ c.keepalive_rx, c.keepalive_tx });
     W.p(out, &len, "drops:\n", .{});
-    W.p(out, &len, "  tun: not_ipv4={d} no_route={d} drop_rule={d} local_loop={d} unknown_target={d} oversized={d} egress_err={d} send_err={d}\n", .{
-        c.drop_tun_not_ipv4,      c.drop_tun_no_route,  c.drop_tun_drop_rule, c.drop_tun_local_loop,
+    W.p(out, &len, "  tun: not_ipv4={d} no_route={d} drop_rule={d} local_loop={d} unknown_target={d} oversized={d} egress_err={d} send_err={d} no_endpoint={d}\n", .{
+        c.drop_tun_not_ipv4,       c.drop_tun_no_route,  c.drop_tun_drop_rule,  c.drop_tun_local_loop,
         c.drop_tun_unknown_target, c.drop_tun_oversized, c.drop_tun_egress_err, c.drop_tun_send_err,
+        c.drop_tun_no_endpoint,
     });
-    W.p(out, &len, "  udp: unknown_peer={d} auth_or_invalid={d} not_ipv4={d} spoof={d} no_route={d} drop_rule={d} unknown_target={d} no_reflect={d} oversized={d} send_err={d}\n", .{
+    W.p(out, &len, "  udp: unknown_peer={d} auth_or_invalid={d} not_ipv4={d} spoof={d} no_route={d} drop_rule={d} unknown_target={d} no_reflect={d} oversized={d} send_err={d} no_endpoint={d} scan_budget={d}\n", .{
         c.drop_udp_unknown_peer, c.drop_udp_auth_or_invalid, c.drop_udp_not_ipv4,       c.drop_udp_spoof,
         c.drop_udp_no_route,     c.drop_udp_drop_rule,       c.drop_udp_unknown_target, c.drop_udp_no_reflect,
-        c.drop_udp_oversized,    c.drop_udp_send_err,
+        c.drop_udp_oversized,    c.drop_udp_send_err,        c.drop_udp_no_endpoint,    c.drop_udp_scan_budget,
     });
 
     return out[0..len];
@@ -518,8 +531,8 @@ pub fn formatStatusJson(
     var i: usize = 0;
     while (i < registry.len) : (i += 1) {
         const pr = &registry.peers[i];
-        const a: u32 = std.mem.bigToNative(u32, pr.endpoint.addr);
-        const port: u16 = std.mem.bigToNative(u16, pr.endpoint.port);
+        var ep_buf: [21]u8 = undefined;
+        const endpoint = formatEndpoint(&ep_buf, pr.endpoint);
         const src: u32 = pr.allowed_src.network;
 
         // last_seen_wall_ns == 0 means the peer has never been authenticated, so
@@ -539,10 +552,11 @@ pub fn formatStatusJson(
         // Optional human-readable label (observability only); empty string when
         // unset. JSON-escaped so a name can never break the document shape.
         W.jstr(out, &len, pr.nameSlice());
-        W.p(out, &len, "\",\"endpoint\":\"{d}.{d}.{d}.{d}:{d}\",\"allowed_src\":\"{d}.{d}.{d}.{d}/{d}\",\"last_seen_wall_ns\":{d},\"last_seen_age_seconds\":", .{
-            (a >> 24) & 0xff,   (a >> 16) & 0xff,   (a >> 8) & 0xff,   a & 0xff,   port,
-            (src >> 24) & 0xff, (src >> 16) & 0xff, (src >> 8) & 0xff, src & 0xff, pr.allowed_src.prefix,
-            pr.last_seen_wall_ns,
+        W.p(out, &len, "\",\"endpoint\":\"{s}\",\"endpoint_known\":{s},\"allowed_src\":\"{d}.{d}.{d}.{d}/{d}\",\"last_seen_wall_ns\":{d},\"last_seen_age_seconds\":", .{
+            endpoint,              if (endpoint.len == 0) "false" else "true",
+            (src >> 24) & 0xff,    (src >> 16) & 0xff,
+            (src >> 8) & 0xff,     src & 0xff,
+            pr.allowed_src.prefix, pr.last_seen_wall_ns,
         });
         if (seen) {
             W.p(out, &len, "{d}", .{age_secs});
@@ -883,8 +897,7 @@ test "formatStatusJson: valid versioned schema, derived age/online, no secrets (
     var reg = peer.PeerRegistry.init(1);
     const psk: @import("crypto.zig").Key = [_]u8{0xAB} ** 32;
     const ep = try @import("config.zig").parseEndpoint("203.0.113.7:51820");
-    const ep2 = try @import("config.zig").parseEndpoint("198.51.100.9:51820");
-    // Peer 2 was last seen 5s before `now` (online); peer 3 was never seen.
+    // Peer 2 was last seen 5s before `now` (online); peer 3 is waiting for its first packet.
     const now: u64 = 1_700_000_100_000_000_000;
     const boot: u64 = 1_700_000_000_000_000_000;
     const p2 = try reg.add(psk, 2, ep, try @import("config.zig").parseCidr("10.0.0.2/32"), boot);
@@ -892,7 +905,7 @@ test "formatStatusJson: valid versioned schema, derived age/online, no secrets (
     // Peer 2 carries a name (with a JSON metacharacter to exercise escaping);
     // peer 3 is anonymous and must serialize an empty name.
     p2.name_len = try @import("config.zig").parsePeerName(&p2.name, "gw \"alpha\"");
-    _ = try reg.add(psk, 3, ep2, try @import("config.zig").parseCidr("10.0.0.3/32"), boot);
+    _ = try reg.add(psk, 3, null, try @import("config.zig").parseCidr("10.0.0.3/32"), boot);
 
     var c = stats.Counters{};
     c.tun_rx_packets = 5;
@@ -940,6 +953,7 @@ test "formatStatusJson: valid versioned schema, derived age/online, no secrets (
     }
 
     const p0 = p_seen.?;
+    try std.testing.expect(p0.get("endpoint_known").?.bool);
     try std.testing.expectEqualStrings("203.0.113.7:51820", p0.get("endpoint").?.string);
     try std.testing.expectEqualStrings("10.0.0.2/32", p0.get("allowed_src").?.string);
     // The name round-trips through JSON (escaping preserved) for the named peer.
@@ -949,6 +963,8 @@ test "formatStatusJson: valid versioned schema, derived age/online, no secrets (
 
     // Never-seen peer: age is null and the peer is offline.
     const p1 = p_never.?;
+    try std.testing.expect(!p1.get("endpoint_known").?.bool);
+    try std.testing.expectEqualStrings("", p1.get("endpoint").?.string);
     // An anonymous peer serializes an empty name (stable schema).
     try std.testing.expectEqualStrings("", p1.get("name").?.string);
     switch (p1.get("last_seen_age_seconds").?) {
@@ -1011,7 +1027,6 @@ test "openDgramSocket: control socket is bound 0600 regardless of umask (#37)" {
 }
 
 test "control: policy add datagram hot-swaps the active tree" {
-
     var path_buf: [64]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "/tmp/subnetra-add-{d}.sock", .{sys.getpid()});
 
@@ -1043,7 +1058,6 @@ test "control: policy add datagram hot-swaps the active tree" {
 }
 
 test "control: malformed datagram leaves the tree unchanged" {
-
     var path_buf: [64]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "/tmp/subnetra-bad-{d}.sock", .{sys.getpid()});
 
@@ -1281,4 +1295,3 @@ test "client: round-trips a real request() against a served control socket" {
     const reply = try request(path, "policy show\n", &out, 2000);
     try std.testing.expect(std.mem.indexOf(u8, reply, "--dst 172.16.0.0/12 --action forward --target 7") != null);
 }
-

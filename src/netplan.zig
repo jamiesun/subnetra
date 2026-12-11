@@ -16,7 +16,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const config = @import("config.zig");
-const reactor = @import("reactor.zig");
+const protocol_v1 = @import("protocol_v1.zig");
 const crypto = @import("crypto.zig");
 
 /// Host command dialect for the bring-up recipe. `iproute2` is Linux's `ip …`;
@@ -41,13 +41,12 @@ pub const OUTER_OVERHEAD: u16 = 28;
 /// Total per-packet overhead added on top of the inner IP packet: subnetra wire
 /// header + AEAD tag + outer IPv4/UDP. Computed from the live constants so the
 /// recommended MTU can never silently drift from the actual protocol.
-pub const TUNNEL_OVERHEAD: u16 = reactor.HEADER_LEN + crypto.TAG_LEN + OUTER_OVERHEAD;
+pub const TUNNEL_OVERHEAD: u16 = protocol_v1.HEADER_LEN + crypto.TAG_LEN + OUTER_OVERHEAD;
 
-/// Largest safe inner (tunnel) MTU for a given underlay path MTU. Returns 0 if
-/// the path is too small to carry any payload (degenerate config).
+/// Largest v1 inner packet that fits the path and the codec. Returns 0 if the
+/// path is too small to carry any payload.
 pub fn maxTunMtu(path_mtu: u16) u16 {
-    if (path_mtu <= TUNNEL_OVERHEAD) return 0;
-    return path_mtu - TUNNEL_OVERHEAD;
+    return @min(path_mtu -| TUNNEL_OVERHEAD, protocol_v1.MAX_PLAINTEXT);
 }
 
 /// Default underlay path MTU assumed when the operator does not override it.
@@ -181,7 +180,7 @@ pub fn render(out: []u8, cfg: config.Config, tun_name: []const u8, path_mtu: u16
     try w.print("# underlay path MTU assumed: {d} (override with --path-mtu N)\n", .{path_mtu});
     try w.print(
         "# tunnel overhead: {d} bytes (wire header {d} + AEAD tag {d} + outer IPv4/UDP {d})\n",
-        .{ TUNNEL_OVERHEAD, reactor.HEADER_LEN, crypto.TAG_LEN, OUTER_OVERHEAD },
+        .{ TUNNEL_OVERHEAD, protocol_v1.HEADER_LEN, crypto.TAG_LEN, OUTER_OVERHEAD },
     );
     try w.print("# recommended max tunnel MTU for this path: {d}\n", .{max_mtu});
     if (cfg.local_tun_mtu > max_mtu) {
@@ -210,6 +209,17 @@ pub fn render(out: []u8, cfg: config.Config, tun_name: []const u8, path_mtu: u16
             try w.print("# (peer id {d}: allowed_src is 0.0.0.0/0 — no route emitted; set a specific prefix)\n", .{cfg.peers[i].id});
             continue;
         }
+        // Linux installs this connected route when it assigns the address above.
+        // Do not emit an explicit duplicate that would fail on a fresh host.
+        if (dialect == .iproute2) {
+            if (cfg.local_tun_ip) |local| {
+                if (local.prefix < 32 and std.meta.eql(networkOf(local), net)) {
+                    try w.writeAll("# matching connected route is installed with the interface address\n");
+                    any_route = true;
+                    continue;
+                }
+            }
+        }
         try emitRoute(w, dialect, tun_name, net);
         any_route = true;
     }
@@ -228,6 +238,8 @@ pub fn render(out: []u8, cfg: config.Config, tun_name: []const u8, path_mtu: u16
 test "maxTunMtu derives from the live wire constants" {
     // 1500 path: 1500 - (20 + 16 + 28) = 1436.
     try std.testing.expectEqual(@as(u16, 1436), maxTunMtu(1500));
+    try std.testing.expectEqual(@as(u16, 1356), maxTunMtu(1420));
+    try std.testing.expectEqual(@as(u16, 1452), maxTunMtu(9000));
     try std.testing.expectEqual(@as(u16, 64), TUNNEL_OVERHEAD);
     // Degenerate: path no larger than the overhead yields 0.
     try std.testing.expectEqual(@as(u16, 0), maxTunMtu(TUNNEL_OVERHEAD));
@@ -255,6 +267,20 @@ test "render: deterministic plan with address, route, and MTU" {
     try std.testing.expect(std.mem.indexOf(u8, plan, "recommended max tunnel MTU for this path: 1436") != null);
     // 1400 <= 1436, so no warning.
     try std.testing.expect(std.mem.indexOf(u8, plan, "WARNING") == null);
+}
+
+test "render omits a Linux connected route but installs it for a /32 spoke" {
+    var cfg = config.Config.default();
+    cfg.role = .spoke;
+    cfg.local_tun_ip = try config.parseCidr("10.70.0.2/24");
+    cfg.peer_count = 1;
+    cfg.peers[0] = .{ .id = 1, .endpoint = null, .allowed_src = try config.parseCidr("10.70.0.0/24") };
+    var buf: [4096]u8 = undefined;
+    const connected = try render(&buf, cfg, "snr0", 1500, .iproute2);
+    try std.testing.expect(std.mem.indexOf(u8, connected, "ip route add 10.70.0.0/24") == null);
+    cfg.local_tun_ip.?.prefix = 32;
+    const explicit = try render(&buf, cfg, "snr0", 1500, .iproute2);
+    try std.testing.expect(std.mem.indexOf(u8, explicit, "ip route add 10.70.0.0/24 dev snr0") != null);
 }
 
 test "render bsd: macOS ifconfig/route recipe with utun point-to-point address" {

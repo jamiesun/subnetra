@@ -52,6 +52,8 @@ pub const Counters = struct {
     drop_tun_oversized: u64 = 0,
     drop_tun_egress_err: u64 = 0,
     drop_tun_send_err: u64 = 0,
+    /// Target link has no endpoint yet; no seal or UDP send was attempted.
+    drop_tun_no_endpoint: u64 = 0,
 
     // --- UDP ingress drops ---
     /// Header `key_id` selector matched no configured peer (issue #34). Identity
@@ -77,6 +79,8 @@ pub const Counters = struct {
     drop_udp_no_reflect: u64 = 0,
     drop_udp_oversized: u64 = 0,
     drop_udp_send_err: u64 = 0,
+    /// Relay target is registered but its return endpoint is not known yet.
+    drop_udp_no_endpoint: u64 = 0,
 
     pub fn inc(self: *Counters, comptime field: []const u8) void {
         @field(self, field) += 1;

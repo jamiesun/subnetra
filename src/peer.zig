@@ -29,7 +29,9 @@ pub const LOCAL_TARGET: u32 = 0;
 
 pub const Peer = struct {
     id: u32,
-    endpoint: sys.sockaddr.in,
+    /// Configured or learned return address. null means a hub peer is waiting
+    /// for its first valid packet, not a matchable placeholder sockaddr.
+    endpoint: ?sys.sockaddr.in,
     allowed_src: config.Cidr,
     /// Transmit session: epoch-bound key + monotonic counter (issue #14).
     tx: crypto.TxSession,
@@ -133,7 +135,7 @@ pub const PeerRegistry = struct {
         self: *PeerRegistry,
         psk: crypto.Key,
         id: u32,
-        endpoint: sys.sockaddr.in,
+        endpoint: ?sys.sockaddr.in,
         allowed_src: config.Cidr,
         boot_epoch: u64,
     ) RegistryError!*Peer {
@@ -143,7 +145,9 @@ pub const PeerRegistry = struct {
         if (id > MAX_MESH_ID or self.local_id > MAX_MESH_ID) return error.PeerIdOutOfRange;
         if (self.len >= MAX_PEERS) return error.TooManyPeers;
         if (self.findById(id) != null) return error.DuplicateId;
-        if (self.findByAddr(endpoint.addr, endpoint.port) != null) return error.DuplicateEndpoint;
+        if (endpoint) |ep| {
+            if (self.findByAddr(ep.addr, ep.port) != null) return error.DuplicateEndpoint;
+        }
 
         // Sender uses (local -> peer); the peer derives the matching rx key with
         // the same ordered pair, and vice versa.
@@ -169,12 +173,13 @@ pub const PeerRegistry = struct {
         return null;
     }
 
-    /// Look a peer up by its UDP endpoint (network byte order), used as the
-    /// inbound source-endpoint filter.
+    /// Look up a known UDP endpoint (network byte order). Used to reject
+    /// duplicate seeds and as a masked-header key-trial hint, not for auth.
     pub fn findByAddr(self: *PeerRegistry, addr: u32, port: u16) ?*Peer {
         var i: usize = 0;
         while (i < self.len) : (i += 1) {
-            if (self.peers[i].endpoint.addr == addr and self.peers[i].endpoint.port == port) {
+            const ep = self.peers[i].endpoint orelse continue;
+            if (ep.addr == addr and ep.port == port) {
                 return &self.peers[i];
             }
         }
@@ -217,7 +222,7 @@ test "registry: add, lookup, and directional keys agree across the link" {
     try std.testing.expectEqual(a, hub.findById(2).?);
     try std.testing.expectEqual(b, hub.findById(3).?);
     try std.testing.expect(hub.findById(9) == null);
-    try std.testing.expectEqual(a, hub.findByAddr(a.endpoint.addr, a.endpoint.port).?);
+    try std.testing.expectEqual(a, hub.findByAddr(a.endpoint.?.addr, a.endpoint.?.port).?);
 
     // The hub's tx link key to peer 2 must equal peer 2's rx link key for traffic
     // from the hub: spoke 2 (local id 2) derives rx = deriveLinkKey(psk, 1, 2).
@@ -331,7 +336,7 @@ test "registry: fromConfig carries the peer name as resident metadata only" {
     const rx_before = p2.rx.link_key;
     p2.name_len = try config.parsePeerName(&p2.name, "renamed-gw");
     try std.testing.expectEqual(p2, reg.findById(2).?);
-    try std.testing.expectEqual(p2, reg.findByAddr(p2.endpoint.addr, p2.endpoint.port).?);
+    try std.testing.expectEqual(p2, reg.findByAddr(p2.endpoint.?.addr, p2.endpoint.?.port).?);
     try std.testing.expectEqualSlices(u8, &tx_before, &p2.tx.link_key);
     try std.testing.expectEqualSlices(u8, &rx_before, &p2.rx.link_key);
 }

@@ -131,6 +131,16 @@ This derives `10.0.0.2/32 → peer 2` and `10.0.0.3/32 → peer 3`. The hub rela
 between spokes by longest-prefix match, and never reflects a packet back to its
 source.
 
+### Receive-first peers
+
+A hub can omit `endpoint` from a peer with a known ID, key and `allowed_src`.
+This is useful for NATed spokes with no predictable public address. The hub does
+not send or buffer traffic for that peer until its first authenticated, unreplayed
+empty keepalive or source-checked data packet establishes the return address.
+`status` shows `endpoint=pending` before that; a new hub process learns it again.
+If a legacy hub requires an initial address, keep explicit endpoint seeds until
+it is upgraded. For a generated example, see [Management Network Inventory](management-inventory.md).
+
 ### Reaching the hub itself
 
 The derived hub table forwards **only to spokes** — it never delivers to the hub's

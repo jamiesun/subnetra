@@ -6,6 +6,10 @@ hub earn its name — it **relays** traffic between the spokes, which never talk
 each other directly. It assumes you have the `subnetrad` daemon and `subnetra`
 control tool installed (see [Installation](installation.md)).
 
+For a fresh management network, the [inventory workflow](../configuration/management-inventory.md)
+can generate all three configs and their keys. The manual examples below also work
+with older v1 builds that still require numeric spoke endpoints on the hub.
+
 Throughout: the hub is at the public address `203.0.113.1:18020`, spoke **A**
 (overlay `10.0.0.2`) at `203.0.113.2`, and spoke **B** (overlay `10.0.0.3`) at
 `203.0.113.3`.
@@ -82,8 +86,8 @@ the network:
 
 ```bash
 subnetrad --check --config config.json
-# spoke A: subnetra v… (mtu=1452, udp_ports={ 18020 }, mode=raw_direct, local_id=2, peers=1) [config ok]
-# hub:     subnetra v… (mtu=1452, udp_ports={ 18020, 18023, 18026 }, mode=raw_direct, local_id=1, peers=2) [config ok]
+# spoke A: subnetra v… (mtu=1436, udp_ports={ 18020 }, mode=raw_direct, local_id=2, peers=1) [config ok]
+# hub:     subnetra v… (mtu=1436, udp_ports={ 18020, 18023, 18026 }, mode=raw_direct, local_id=1, peers=2) [config ok]
 ```
 
 ## 4. Print and apply the host network plan

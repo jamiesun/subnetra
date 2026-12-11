@@ -51,7 +51,8 @@ Artifacts land in `zig-out/bin/`: `subnetrad` and `subnetra`.
 | `src/config.zig` | Config parse + sanity checks |
 | `src/policy.zig` | CIDR longest-prefix match + lock-free RCU `ActiveTree` |
 | `src/crypto.zig` | ChaCha20-Poly1305, monotonic nonce, anti-replay |
-| `src/reactor.zig` | Wire header, egress dispatch, readiness reactor |
+| `src/protocol_v1.zig` | Socket-free datagram framing, peer selection and receive validation |
+| `src/reactor.zig` | I/O and batching, return-path learning, routing, readiness loop |
 | `src/peer.zig` | Per-peer endpoint + crypto registry |
 | `src/os/` | Comptime OS backend: `linux.zig` (epoll + `/dev/net/tun`), `darwin.zig` (`poll(2)` + `utun`), `mod.zig` (selector) |
 | `src/uds.zig` | Control socket + command tokenizer |
@@ -97,8 +98,11 @@ NAT remap.
 
 For a throughput/PPS baseline, the sibling
 [`test/integration/bench.sh`](https://github.com/jamiesun/subnetra/blob/main/test/integration/bench.sh)
-stands up the same star, builds `-Doptimize=ReleaseFast` (measurement only), and
-reads achieved pps / Gbps / hub-CPU% from each daemon's own counters.
+stands up the same star and reports hub forwarding, destination TUN delivery,
+hub CPU per delivered packet, and p95 RTT at a separate fixed ICMP rate. It
+builds `ReleaseFast` by default; set `SUBNETRA_BENCH_OPTIMIZE=ReleaseSmall` to
+measure release builds. `SUBNETRA_BENCH_SOURCE_DIR` lets the same harness measure
+another checkout, e.g. a clean `v0.9.0` source tree.
 
 ## Contributing principles
 

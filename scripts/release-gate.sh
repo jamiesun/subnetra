@@ -9,7 +9,7 @@
 # Requirements (the harness will FAIL, not skip, if any are missing):
 #   - root / CAP_NET_ADMIN          (sudo)
 #   - /dev/net/tun                  (sudo modprobe tun)
-#   - ip, tcpdump, ping             (iproute2, tcpdump, iputils)
+#   - ip, tcpdump, ping, nft, python3 (iproute2, tcpdump, iputils, nftables)
 #   - zig 0.16.0 on PATH
 #
 # Usage (from anywhere in the repo):

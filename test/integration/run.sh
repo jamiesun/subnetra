@@ -31,6 +31,8 @@
 #      throughput baseline is recorded (PRD §5.2). The soak window is short by
 #      default (SUBNETRA_SOAK_SECS, default 15s); the PRD's 10-minute run is the
 #      manual/release acceptance target.
+#   9. Inventory-generated management overlay, including NAT return-path learning,
+#      restart recovery, unchanged default routes, and MTU boundaries.
 #
 # Usage (from repo root, on the host):
 #   docker build -t subnetra-dev -f .devcontainer/Dockerfile .
@@ -179,6 +181,7 @@ A_PID=""             # spoke-A daemon PID
 B_PID=""             # spoke-B daemon PID
 PROBE_RAN=0          # set to 1 once the active-probe / stealth scenario executes
 SOAK_RAN=0           # set to 1 once the memory-soak scenario executes
+MGMT_RAN=0           # set to 1 after the management overlay test completes
 SOAK_RSS_BASE="-"    # hub RSS (kB) sampled after warmup
 SOAK_RSS_FINAL="-"   # hub RSS (kB) sampled after the sustained-load window
 SOAK_PPS="-"         # relayed echo packets/sec observed during the soak
@@ -697,6 +700,23 @@ e2e_soak() {
 }
 e2e_soak
 
+# --- scenario 5: inventory-managed overlay behind NAT -------------------------
+e2e_management() {
+  [ "$E2E_RAN" -eq 1 ] || { skip "management overlay e2e: privileged netns setup did not run"; return; }
+  for tool in nft python3; do
+    command -v "$tool" >/dev/null 2>&1 || { skip "management overlay e2e: $tool not installed"; return; }
+  done
+  zig build tool:config-gen >/dev/null || die "could not build config-gen"
+  local cycles="${SUBNETRA_RECOVERY_CYCLES:-1}"
+  if [ "$RELEASE_GATE" = 1 ]; then cycles="${SUBNETRA_RECOVERY_CYCLES:-20}"; fi
+  SUBNETRA_RECOVERY_CYCLES="$cycles" bash test/integration/management.sh \
+    "$PWD/zig-out/bin/subnetrad" "$SUBNETRA_BIN" "$PWD/zig-out/tools/config-gen" \
+    "${SUBNETRA_V090_DAEMON:-}" || die "management overlay e2e failed"
+  MGMT_RAN=1
+  ok "inventory-managed overlay behind NAT: passed ($cycles cycles per fault)"
+}
+e2e_management
+
 # --- release gate + evidence (issue #26) -----------------------------------
 # In release-gate mode every SKIP already aborts via skip(); this is the final
 # backstop: a release MUST have actually run the live privileged e2e.
@@ -705,6 +725,7 @@ if [ "$RELEASE_GATE" = "1" ]; then
   [ "$E2E_RAN" -eq 1 ] || die "release gate: the live netns relay e2e did not run — cannot certify this release"
   [ "$PROBE_RAN" -eq 1 ] || die "release gate: the active-probe / stealth scenario did not run — cannot certify this release"
   [ "$SOAK_RAN" -eq 1 ] || die "release gate: the memory-soak scenario did not run — cannot certify this release"
+  [ "$MGMT_RAN" -eq 1 ] || die "release gate: the management overlay scenario did not run"
 fi
 
 # Machine-readable evidence block: native build, foreign cross-build,
@@ -714,6 +735,7 @@ zig_ver=$(zig version 2>/dev/null || echo unknown)
 e2e_result=$([ "$E2E_RAN" -eq 1 ] && echo pass || echo skipped)
 probe_result=$([ "$PROBE_RAN" -eq 1 ] && echo pass || echo skipped)
 soak_result=$([ "$SOAK_RAN" -eq 1 ] && echo pass || echo skipped)
+mgmt_result=$([ "$MGMT_RAN" -eq 1 ] && echo pass || echo skipped)
 evidence=$(cat <<EOF
 release_gate=${RELEASE_GATE}
 git_commit=${git_commit}
@@ -729,6 +751,7 @@ unit_tests=${EV_UNIT}
 netns_e2e=${e2e_result}
 active_probe=${probe_result}
 memory_soak=${soak_result}
+management_overlay=${mgmt_result}
 soak_hub_rss_kb_base=${SOAK_RSS_BASE}
 soak_hub_rss_kb_final=${SOAK_RSS_FINAL}
 soak_relay_pps=${SOAK_PPS}

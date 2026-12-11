@@ -11,10 +11,13 @@ Subnetra assumes a hostile underlay: an attacker can observe, drop, modify,
 inject, and replay UDP datagrams, and can actively probe the listening port. The
 design goals are:
 
-- **Confidentiality & integrity** of every inner packet.
+- **Per-link confidentiality and integrity** of the inner packet. The forwarding
+  hub sees the plaintext; a compromised static PSK does not give forward secrecy.
 - **Stealth** — an active prober cannot distinguish a Subnetra endpoint from a
   host that simply drops traffic.
-- **No replay** of captured ciphertext into the protected network.
+- **Replay protection** within the observed receive session and against retired
+  epochs while the receiver retains its state. This does not prove freshness of
+  the first packet in a previously unseen epoch.
 - **Compartmentalization** — compromising one spoke's key must not forge any
   other link.
 

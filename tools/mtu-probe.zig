@@ -191,16 +191,10 @@ const Bisect = struct {
     }
 };
 
-/// Clamp the path-derived tunnel MTU to the daemon's accepted range so the
-/// printed recommendation is always a value `config.validate()` will accept.
-/// `netplan.maxTunMtu` can return 0..67 (below `MTU_MIN`) for a tiny path, so
-/// both ends are clamped; callers should additionally warn when the raw value
-/// is below `MTU_MIN` (the path cannot carry a usable tunnel).
+/// Use the same path/codec ceiling as the network plan. If the path cannot
+/// carry the minimum usable MTU, print the minimum alongside a warning.
 fn recommendedTunMtu(path_mtu: u16) u16 {
-    const m = netplan.maxTunMtu(path_mtu);
-    if (m > config.MTU_MAX) return config.MTU_MAX;
-    if (m < config.MTU_MIN) return config.MTU_MIN;
-    return m;
+    return @max(config.MTU_MIN, netplan.maxTunMtu(path_mtu));
 }
 
 // ---- I/O roles ----
@@ -332,8 +326,7 @@ fn runProber(io: std.Io, args: std.process.Args, dst_str: []const u8) !void {
     var buf: [MAX_PAYLOAD]u8 = undefined;
     var line: [256]u8 = undefined;
 
-    writeOut(io, std.fmt.bufPrint(&line,
-        "mtu-probe: probing {s}  range={d}..{d} (path MTU)  DF=on tries={d} timeout={d}ms\n", .{
+    writeOut(io, std.fmt.bufPrint(&line, "mtu-probe: probing {s}  range={d}..{d} (path MTU)  DF=on tries={d} timeout={d}ms\n", .{
         dst_str, floor, ceil, tries, timeout_ms,
     }) catch "");
 
@@ -341,8 +334,7 @@ fn runProber(io: std.Io, args: std.process.Args, dst_str: []const u8) !void {
     // (responder down, all probes dropped, or the path is below the IPv4 minimum).
     var seq: u32 = 1;
     if (!probeOnce(io, fd, &dst, &buf, nonce, seq, floor, tries, timeout_ms)) {
-        writeOut(io, std.fmt.bufPrint(&line,
-            "mtu-probe: NO RESPONSE at the floor ({d}B). Responder not running/reachable, all\n" ++
+        writeOut(io, std.fmt.bufPrint(&line, "mtu-probe: NO RESPONSE at the floor ({d}B). Responder not running/reachable, all\n" ++
             "  probes dropped, or the path MTU is below {d}. Lower --floor or check the link.\n", .{
             floor, floor,
         }) catch "");
@@ -368,8 +360,7 @@ fn runProber(io: std.Io, args: std.process.Args, dst_str: []const u8) !void {
     }
 
     const rec = recommendedTunMtu(path_mtu);
-    writeOut(io, std.fmt.bufPrint(&line,
-        "mtu-probe: result\n" ++
+    writeOut(io, std.fmt.bufPrint(&line, "mtu-probe: result\n" ++
         "  underlay path MTU : {d} bytes   (largest UDP payload that round-tripped: {d} + {d} IPv4/UDP)\n" ++
         "  subnetra overhead : {d} bytes\n" ++
         "  recommended       : local_tun_mtu = {d}\n", .{
@@ -377,16 +368,14 @@ fn runProber(io: std.Io, args: std.process.Args, dst_str: []const u8) !void {
     }) catch "");
 
     if (netplan.maxTunMtu(path_mtu) < config.MTU_MIN) {
-        writeOut(io, std.fmt.bufPrint(&line,
-            "  WARNING: this path ({d}B) is too small to carry a usable tunnel; local_tun_mtu was\n" ++
+        writeOut(io, std.fmt.bufPrint(&line, "  WARNING: this path ({d}B) is too small to carry a usable tunnel; local_tun_mtu was\n" ++
             "           floored to the minimum {d}. A path of at least {d}B is needed.\n", .{
             path_mtu, config.MTU_MIN, @as(u16, config.MTU_MIN) + TUNNEL_OVERHEAD,
         }) catch "");
     }
 
     if (path_mtu >= ceil) {
-        writeOut(io, std.fmt.bufPrint(&line,
-            "  note: every probe up to --ceil ({d}) succeeded; the true path MTU may be higher.\n" ++
+        writeOut(io, std.fmt.bufPrint(&line, "  note: every probe up to --ceil ({d}) succeeded; the true path MTU may be higher.\n" ++
             "        Re-run with a larger --ceil (e.g. --ceil 9000) on jumbo-frame paths.\n", .{ceil}) catch "");
     }
 }
@@ -537,8 +526,8 @@ test "mtu-probe: recommended tunnel MTU subtracts the live overhead and clamps t
     // 1500 path -> 1436, exactly the daemon's default (issue #98); proves no drift.
     try std.testing.expectEqual(config.DEFAULT_TUN_MTU, recommendedTunMtu(1500));
     try std.testing.expectEqual(@as(u16, 1492 - 64), recommendedTunMtu(1492));
-    // A path larger than 1500 still clamps the inner MTU to the accepted maximum.
-    try std.testing.expectEqual(config.MTU_MAX, recommendedTunMtu(9000));
+    // A jumbo underlay cannot raise the v1 codec ceiling.
+    try std.testing.expectEqual(bt.protocol_v1.MAX_PLAINTEXT, recommendedTunMtu(9000));
     // A path too small for a usable tunnel clamps UP to the accepted minimum, so
     // the printed value is always one `config.validate()` accepts.
     try std.testing.expectEqual(config.MTU_MIN, recommendedTunMtu(100)); // maxTunMtu(100)=36 < 68
@@ -548,5 +537,5 @@ test "mtu-probe: recommended tunnel MTU subtracts the live overhead and clamps t
 test "mtu-probe: overhead constants track the live protocol" {
     try std.testing.expectEqual(@as(u16, 28), OUTER);
     try std.testing.expectEqual(@as(u16, 64), TUNNEL_OVERHEAD);
-    try std.testing.expectEqual(TUNNEL_OVERHEAD, bt.reactor.HEADER_LEN + bt.crypto.TAG_LEN + OUTER);
+    try std.testing.expectEqual(TUNNEL_OVERHEAD, bt.protocol_v1.HEADER_LEN + bt.crypto.TAG_LEN + OUTER);
 }

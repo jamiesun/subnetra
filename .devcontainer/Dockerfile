@@ -23,7 +23,7 @@ RUN set -eux; \
     apt-get update; \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ca-certificates curl xz-utils \
-        iproute2 iputils-ping tcpdump \
+        iproute2 iputils-ping tcpdump nftables python3 \
         binutils file \
         git; \
     rm -rf /var/lib/apt/lists/*

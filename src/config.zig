@@ -107,6 +107,8 @@ pub const SanityError = error{
     SubnetOverlap,
     InvalidPsk,
     DuplicatePsk,
+    /// A spoke or manual node cannot start without an initial return address.
+    InvalidEndpoint,
     /// role=hub: a peer's `allowed_src` is the permissive 0.0.0.0/0, so it could
     /// claim (and source-spoof) the whole address space. Each hub peer must own
     /// a specific prefix.
@@ -190,7 +192,8 @@ pub const Cidr = struct {
 /// keep working without extra configuration.
 pub const PeerSpec = struct {
     id: u32,
-    endpoint: sys.sockaddr.in,
+    /// Numeric seed, or null for a hub that waits for authenticated traffic.
+    endpoint: ?sys.sockaddr.in,
     allowed_src: Cidr = .{ .network = 0, .prefix = 0 },
     /// Private per-link pre-shared key (issue #13). Each peer link has its OWN
     /// secret, so compromising one spoke's PSK cannot derive any other link's
@@ -273,9 +276,8 @@ pub fn parseEndpoint(text: []const u8) EndpointError!sys.sockaddr.in {
 }
 
 pub const Config = struct {
-    /// v1 header/config negotiation version (fixed to 1 in v1). Reserved for
-    /// future STATIC per-link transport-mode selection, never an on-wire
-    /// handshake or in-band negotiation (AGENT.md iron law #8).
+    /// Reserved legacy config field. Not used to select a codec, authenticate
+    /// a link, or gate old parsers; v1 wire version is independent.
     negotiation_version: u8 = 1,
     /// Tunnel MTU.
     local_tun_mtu: u16 = DEFAULT_TUN_MTU,
@@ -406,6 +408,7 @@ pub const Config = struct {
         i = 0;
         while (i < self.peer_count) : (i += 1) {
             if (self.peers[i].id > 0xFFFF) return SanityError.PeerIdOutOfRange;
+            if (self.role != .hub and self.peers[i].endpoint == null) return SanityError.InvalidEndpoint;
         }
         for (host_subnets) |hs| {
             if (self.virtual_subnet.overlaps(hs)) return SanityError.SubnetOverlap;
@@ -491,7 +494,7 @@ pub const Config = struct {
     /// pre-shared key, a required 64-char hex string (issue #13).
     const WirePeer = struct {
         id: u32 = 0,
-        endpoint: []const u8 = "",
+        endpoint: ?[]const u8 = null,
         allowed_src: []const u8 = "0.0.0.0/0",
         psk: []const u8 = "",
         /// Optional human-readable label (issue: peer name). Omitted (`""`) keeps
@@ -571,7 +574,12 @@ pub const Config = struct {
             // Copy every field out by value so nothing borrows the parse arena.
             cfg.peers[i] = .{
                 .id = wp.id,
-                .endpoint = parseEndpoint(wp.endpoint) catch return error.InvalidEndpoint,
+                .endpoint = if (wp.endpoint) |text|
+                    parseEndpoint(text) catch return error.InvalidEndpoint
+                else if (role == .hub)
+                    null
+                else
+                    return error.InvalidEndpoint,
                 .allowed_src = parseCidr(wp.allowed_src) catch return error.InvalidCidr,
                 .psk = pk,
             };
@@ -605,16 +613,30 @@ pub const Config = struct {
     }
 };
 
+const test_endpoint = sys.sockaddr.in{ .family = sys.AF.INET, .port = 1, .addr = 1 };
+
 test "validate: MTU out of range is rejected" {
     var cfg = Config.default();
     // provision a peer with a non-zero PSK so the MTU fuse is what fires
     cfg.peer_count = 1;
-    cfg.peers[0] = .{ .id = 2, .endpoint = undefined, .psk = [_]u8{0x5a} ** 32 };
+    cfg.peers[0] = .{ .id = 2, .endpoint = test_endpoint, .psk = [_]u8{0x5a} ** 32 };
     cfg.local_tun_mtu = 9000;
     try std.testing.expectError(SanityError.MtuOutOfRange, cfg.validate(&.{}));
 
     cfg.local_tun_mtu = 1452;
     try cfg.validate(&.{});
+}
+
+test "an endpoint may be omitted only for a preconfigured hub peer" {
+    const link = "\"peers\":[{\"id\":2,\"allowed_src\":\"10.0.0.2/32\",\"psk\":\"" ++ ("a" ** 64) ++ "\"}]";
+    const a = std.testing.allocator;
+    const hub = try Config.fromJson(a, "{\"role\":\"hub\",\"local_id\":1," ++ link ++ "}");
+    try hub.validate(&.{});
+    try std.testing.expect(hub.peers[0].endpoint == null);
+    try std.testing.expectError(error.InvalidEndpoint, Config.fromJson(a, "{\"role\":\"spoke\",\"local_id\":1," ++ link ++ "}"));
+    try std.testing.expectError(error.InvalidEndpoint, Config.fromJson(a, "{\"local_id\":1," ++ link ++ "}"));
+    const explicit_empty = "{\"role\":\"hub\",\"local_id\":1,\"peers\":[{\"id\":2,\"endpoint\":\"\",\"allowed_src\":\"10.0.0.2/32\",\"psk\":\"" ++ ("a" ** 64) ++ "\"}]}";
+    try std.testing.expectError(error.InvalidEndpoint, Config.fromJson(a, explicit_empty));
 }
 
 test "default local_tun_mtu is the safe inner MTU for a 1500 underlay (issue #98)" {
@@ -627,7 +649,7 @@ test "default local_tun_mtu is the safe inner MTU for a 1500 underlay (issue #98
 test "validate: a peer or local id beyond the u16 key_id range is rejected (issue #34)" {
     var cfg = Config.default();
     cfg.peer_count = 1;
-    cfg.peers[0] = .{ .id = 0x1_0000, .endpoint = undefined, .psk = [_]u8{0x5a} ** 32 };
+    cfg.peers[0] = .{ .id = 0x1_0000, .endpoint = test_endpoint, .psk = [_]u8{0x5a} ** 32 };
     try std.testing.expectError(SanityError.PeerIdOutOfRange, cfg.validate(&.{}));
 
     // The maximum in-range id clears the gate.
@@ -642,7 +664,7 @@ test "validate: a peer or local id beyond the u16 key_id range is rejected (issu
 test "validate: virtual/host subnet overlap is rejected" {
     var cfg = Config.default(); // 10.0.0.0/24
     cfg.peer_count = 1;
-    cfg.peers[0] = .{ .id = 2, .endpoint = undefined, .psk = [_]u8{0x5a} ** 32 };
+    cfg.peers[0] = .{ .id = 2, .endpoint = test_endpoint, .psk = [_]u8{0x5a} ** 32 };
     const overlap = Cidr{ .network = 0x0A00_0000, .prefix = 16 }; // 10.0.0.0/16
     try std.testing.expectError(SanityError.SubnetOverlap, cfg.validate(&.{overlap}));
 
@@ -659,21 +681,21 @@ test "validate: a missing/all-zero per-peer PSK is rejected (mandatory PSK, iron
     // A peer with an all-zero PSK is still rejected.
     var zero = Config.default();
     zero.peer_count = 1;
-    zero.peers[0] = .{ .id = 2, .endpoint = undefined, .psk = [_]u8{0} ** 32 };
+    zero.peers[0] = .{ .id = 2, .endpoint = test_endpoint, .psk = [_]u8{0} ** 32 };
     try std.testing.expectError(SanityError.InvalidPsk, zero.validate(&.{}));
 
     // A provisioned per-peer PSK clears the gate.
     var cfg = Config.default();
     cfg.peer_count = 1;
-    cfg.peers[0] = .{ .id = 2, .endpoint = undefined, .psk = [_]u8{0x01} ** 32 };
+    cfg.peers[0] = .{ .id = 2, .endpoint = test_endpoint, .psk = [_]u8{0x01} ** 32 };
     try cfg.validate(&.{});
 }
 
 test "validate: reusing one PSK across peers is rejected (per-peer isolation, issue #13)" {
     var cfg = Config.default();
     cfg.peer_count = 2;
-    cfg.peers[0] = .{ .id = 2, .endpoint = undefined, .psk = [_]u8{0x5a} ** 32 };
-    cfg.peers[1] = .{ .id = 3, .endpoint = undefined, .psk = [_]u8{0x5a} ** 32 };
+    cfg.peers[0] = .{ .id = 2, .endpoint = test_endpoint, .psk = [_]u8{0x5a} ** 32 };
+    cfg.peers[1] = .{ .id = 3, .endpoint = test_endpoint, .psk = [_]u8{0x5a} ** 32 };
     try std.testing.expectError(SanityError.DuplicatePsk, cfg.validate(&.{}));
 
     // Distinct per-link PSKs are accepted.
@@ -750,13 +772,13 @@ test "fromJson: explicit listen_ports array wins over the singular field and the
     // gates run first).
     var dup = try Config.fromJson(a, "{ \"listen_ports\": [18020, 18020] }");
     dup.peer_count = 1;
-    dup.peers[0] = .{ .id = 2, .endpoint = undefined, .psk = [_]u8{0x01} ** 32 };
+    dup.peers[0] = .{ .id = 2, .endpoint = test_endpoint, .psk = [_]u8{0x01} ** 32 };
     try std.testing.expectError(SanityError.DuplicateListenPort, dup.validate(&.{}));
 
     // The default port set passes the fuse (one peer present).
     var ok = Config.default();
     ok.peer_count = 1;
-    ok.peers[0] = .{ .id = 2, .endpoint = undefined, .psk = [_]u8{0x01} ** 32 };
+    ok.peers[0] = .{ .id = 2, .endpoint = test_endpoint, .psk = [_]u8{0x01} ** 32 };
     try ok.validate(&.{});
     try std.testing.expectEqualSlices(u16, &DEFAULT_LISTEN_PORTS, ok.listenPorts());
 }
@@ -804,8 +826,8 @@ test "validate: role=hub requires specific, non-overlapping peer allowed_src (is
     var cfg = Config.default();
     cfg.role = .hub;
     cfg.peer_count = 2;
-    cfg.peers[0] = .{ .id = 2, .endpoint = undefined, .allowed_src = .{ .network = 0x0A00_0002, .prefix = 32 }, .psk = [_]u8{0x5a} ** 32 };
-    cfg.peers[1] = .{ .id = 3, .endpoint = undefined, .allowed_src = .{ .network = 0x0A00_0003, .prefix = 32 }, .psk = [_]u8{0x6b} ** 32 };
+    cfg.peers[0] = .{ .id = 2, .endpoint = test_endpoint, .allowed_src = .{ .network = 0x0A00_0002, .prefix = 32 }, .psk = [_]u8{0x5a} ** 32 };
+    cfg.peers[1] = .{ .id = 3, .endpoint = test_endpoint, .allowed_src = .{ .network = 0x0A00_0003, .prefix = 32 }, .psk = [_]u8{0x6b} ** 32 };
     try cfg.validate(&.{});
 
     // A permissive 0.0.0.0/0 allowed_src is rejected for a hub peer.
@@ -821,7 +843,7 @@ test "validate: role=hub requires specific, non-overlapping peer allowed_src (is
 test "validate: role=spoke needs exactly one hub and a local target (issue #21)" {
     var cfg = Config.default();
     cfg.role = .spoke;
-    cfg.peers[0] = .{ .id = 1, .endpoint = undefined, .psk = [_]u8{0x5a} ** 32 };
+    cfg.peers[0] = .{ .id = 1, .endpoint = test_endpoint, .psk = [_]u8{0x5a} ** 32 };
 
     // Zero peers (no hub) is rejected.
     cfg.peer_count = 0;
@@ -829,7 +851,7 @@ test "validate: role=spoke needs exactly one hub and a local target (issue #21)"
 
     // Two peers (ambiguous hub) is rejected.
     cfg.peer_count = 2;
-    cfg.peers[1] = .{ .id = 2, .endpoint = undefined, .psk = [_]u8{0x6b} ** 32 };
+    cfg.peers[1] = .{ .id = 2, .endpoint = test_endpoint, .psk = [_]u8{0x6b} ** 32 };
     try std.testing.expectError(SanityError.SpokeNeedsOneHub, cfg.validate(&.{}));
 
     // One hub but no local target (no local_routes, no local_tun_ip) is rejected.

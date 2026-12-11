@@ -26,6 +26,10 @@ sudo install -m 0755 subnetrad subnetra /usr/local/bin/
 
 ## 2. Provision config and secrets
 
+For a management-only network, generate and validate all node configs with a
+single [offline inventory](../configuration/management-inventory.md). The hand-built
+examples in this guide also support older hubs with explicit spoke endpoints.
+
 Place `config.json` where the service expects it (the units use
 `/etc/subnetra/config.json`), owned by root and mode `0600` because it contains
 PSKs:

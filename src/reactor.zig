@@ -21,7 +21,7 @@
 //! Security model (issue #5):
 //! - Each peer has its own directional keys (`crypto.deriveLinkKey`), so per-peer
 //!   nonce counters can never collide under the shared PSK.
-//! - Inbound datagrams are filtered by source endpoint; the decoded inner IPv4
+//! - The v1 header selects a candidate peer, not the UDP endpoint; the inner IPv4
 //!   source must fall inside the source peer's `allowed_src` prefix, defeating
 //!   inner-source spoofing by an authenticated spoke.
 //! - The hub never reflects a packet back to its source peer (no-reflect guard).
@@ -37,59 +37,15 @@ const sys = @import("sys.zig");
 const os = @import("os/mod.zig");
 const policy = @import("policy.zig");
 const crypto = @import("crypto.zig");
+const wire_v1 = @import("protocol_v1.zig");
 const peer = @import("peer.zig");
 const uds = @import("uds.zig");
 const stats = @import("stats.zig");
 const config = @import("config.zig");
 
-/// Private wire header (packed struct, physically aligned): 1B version + 1B
-/// flags + 2B key_id (issue #34, the sender's own mesh id, used by the receiver
-/// to SELECT the candidate peer/key before authentication so a NATed/roaming
-/// spoke is identified by its key rather than its source endpoint) + 8B boot
-/// epoch (issue #14, identifies the sender's current session so the receiver can
-/// derive the matching session key statelessly and scope anti-replay per
-/// session) + 8B monotonic sequence number (doubles as the nonce and anti-replay
-/// basis). 20 bytes total. The header is serialized field-by-field (see
-/// `encodeEgress`/`decodeIngress`) rather than by memory layout, so the wire
-/// format is endian-stable.
-pub const WireHeader = packed struct {
-    version: u8 = 1,
-    flags: u8 = 0,
-    /// Sender mesh id (issue #34). An UNAUTHENTICATED selector: the receiver
-    /// uses it only to pick which peer's key to try; a tampered value selects a
-    /// wrong key and fails authentication (fail-closed). Little-endian on wire.
-    key_id: u16 = 0,
-    /// Sender boot epoch (wall-clock ns at startup); never zero.
-    epoch: u64,
-    seq: u64,
-};
-
-pub const HEADER_LEN = @divExact(@bitSizeOf(WireHeader), 8);
-
-/// On-wire protocol version for v1.
-pub const WIRE_VERSION: u8 = 1;
-
-/// `WireHeader.flags` bit 0 (issue #96): this datagram is a one-way spoke→hub
-/// keepalive, not a tunnelled packet. Its sealed body carries NO inner IP packet
-/// (zero-length plaintext). The hub authenticates it like any datagram, uses it
-/// only to keep the NAT pinhole open and refresh the learned endpoint, then drops
-/// it before any inner-IPv4 parsing or routing. Every other flag bit stays
-/// reserved (must be zero); a datagram setting one is dropped by `decodeIngress`.
-pub const FLAG_KEEPALIVE: u8 = 0b0000_0001;
-
-/// Full-registry trial-scan budget per UDP drain when header obfuscation is on
-/// (issue #174). The source-endpoint fast path resolves every steady-state
-/// datagram with ONE keyed hash; only a datagram from an UNKNOWN source endpoint
-/// (a genuinely roamed/restarted peer — or off-path junk with a spoofed source)
-/// falls back to trialing every configured peer's rx link key. This budget caps
-/// those fallback scans per `pumpUdpIngress` drain, bounding the worst-case
-/// unauthenticated CPU amplification at `OBFS_SCAN_BUDGET * MAX_PEERS` keyed
-/// hashes per drain instead of `packets * MAX_PEERS`. It refills every drain, so
-/// a roaming peer locked out by a concurrent flood is only deferred one tick: its
-/// next datagram (or keepalive) retries, wins a scan slot, authenticates, and its
-/// new endpoint is learned back onto the O(1) fast path. Eight slots per drain
-/// lets even a full 128-peer mesh re-home after a hub restart within a handful of
-/// keepalive-driven drains while keeping the flood ceiling small.
+/// Limit full-registry masked-header scans per UDP drain (#174). Steady-state
+/// traffic needs only an address lookup and a single keyed trial; unrecognized
+/// return paths, including receive-first peers, use the budgeted fallback.
 pub const OBFS_SCAN_BUDGET: u32 = 8;
 
 /// Egress flow-control mode. New modes add a branch here and in `egress`.
@@ -101,23 +57,18 @@ pub const EgressMode = enum {
 
 pub fn mtuFor(mode: EgressMode) u16 {
     return switch (mode) {
-        .raw_direct => 1452,
+        .raw_direct => wire_v1.MAX_PLAINTEXT,
         .kcp_arq => 1428,
         .fec_xor => 1428,
     };
 }
 
-/// Largest tunnelled IP packet (v1 raw_direct MTU).
-pub const MAX_PLAINTEXT: usize = mtuFor(.raw_direct);
-/// Largest datagram that ever crosses the UDP socket: header + ciphertext + tag.
-pub const MAX_WIRE: usize = HEADER_LEN + MAX_PLAINTEXT + crypto.TAG_LEN;
 /// Resident packet buffer size. Sized with headroom for jumbo-ish reads while
-/// staying comfortably above MAX_WIRE.
+/// staying comfortably above wire_v1.MAX_WIRE.
 pub const BUF_LEN: usize = 2048;
 
 comptime {
-    std.debug.assert(BUF_LEN >= MAX_WIRE);
-    std.debug.assert(HEADER_LEN == 20);
+    std.debug.assert(BUF_LEN >= wire_v1.MAX_WIRE);
     // The batch's per-datagram buffer must match the reactor's wire buffer size
     // so a decoded packet always fits when re-sealed into an egress slot.
     std.debug.assert(os.UdpBatch.BUF == BUF_LEN);
@@ -135,142 +86,6 @@ pub fn egress(mode: EgressMode, pkt: []const u8) EgressError!void {
         },
         .kcp_arq, .fec_xor => return EgressError.NotImplemented,
     }
-}
-
-/// Serialize the wire header for the session's next sequence number, seal
-/// `ip_pkt` after it, and return the total wire length. Allocation-free: writes
-/// straight into `out`. The header carries the session `epoch` so the receiver
-/// can derive the matching session key (issue #14); the body is sealed with the
-/// epoch-bound session key, and `seq` is drawn from the per-session monotonic
-/// counter (never reused with the same key).
-pub fn encodeEgress(tx: *crypto.TxSession, key_id: u16, ip_pkt: []const u8, out: []u8) usize {
-    return encodeFramed(tx, key_id, 0, ip_pkt, out);
-}
-
-/// Seal a one-way keepalive (issue #96): the same header + seal path as a data
-/// packet, but with the `KEEPALIVE` flag set and an EMPTY inner payload. Returns
-/// the total wire length (`HEADER_LEN + crypto.TAG_LEN`). The sealed empty body
-/// still authenticates and rides the monotonic nonce + replay window exactly like
-/// a data packet, so it is not a handshake and needs no reply (iron law #8).
-pub fn encodeKeepalive(tx: *crypto.TxSession, key_id: u16, out: []u8) usize {
-    return encodeFramed(tx, key_id, FLAG_KEEPALIVE, &.{}, out);
-}
-
-/// Shared header serialization + seal for `encodeEgress` (flags 0) and
-/// `encodeKeepalive` (flags `KEEPALIVE`, empty body). Allocation-free: writes
-/// straight into `out`.
-fn encodeFramed(tx: *crypto.TxSession, key_id: u16, flags: u8, ip_pkt: []const u8, out: []u8) usize {
-    std.debug.assert(out.len >= HEADER_LEN + ip_pkt.len + crypto.TAG_LEN);
-    const seq = tx.counter.next();
-    out[0] = WIRE_VERSION;
-    out[1] = flags;
-    std.mem.writeInt(u16, out[2..][0..2], key_id, .little); // key_id (sender mesh id)
-    std.mem.writeInt(u64, out[4..][0..8], tx.epoch, .little);
-    std.mem.writeInt(u64, out[12..][0..8], seq, .little);
-    const sealed = crypto.seal(tx.skey, seq, ip_pkt, out[HEADER_LEN..]);
-    return HEADER_LEN + sealed;
-}
-
-/// Read the `key_id` selector (the sender's mesh id) from a datagram's header
-/// without authenticating it. Returns `null` only if the datagram is too short
-/// to hold a header. The value is untrusted until `decodeIngress` authenticates
-/// the datagram under the selected peer's key.
-pub fn parseKeyId(datagram: []const u8) ?u16 {
-    if (datagram.len < HEADER_LEN) return null;
-    return std.mem.readInt(u16, datagram[2..][0..2], .little);
-}
-
-/// XOR-mask the 20-byte cleartext header of a freshly-encoded datagram in place,
-/// hiding the protocol's only fixed / low-entropy bytes (constant `version`,
-/// `flags`, the small `key_id`, the repeated `epoch`, and the low monotonic
-/// `seq`) behind a per-packet pseudorandom pad (`crypto.headerMask`). The pad is
-/// keyed by the directional `link_key` (so the receiver, who shares it, can
-/// reverse this) and salted by the datagram's own 16-byte AEAD tag, which rides
-/// the wire in the clear after the header. The body (ciphertext + tag) is left
-/// untouched — it is already indistinguishable from random — so after masking the
-/// WHOLE datagram looks like uniform random bytes to an observer without the PSK.
-/// `wire` must be a complete datagram (header ‖ ciphertext ‖ tag), i.e. at least
-/// `HEADER_LEN + crypto.TAG_LEN` bytes.
-pub fn obfuscateHeader(link_key: crypto.Key, wire: []u8) void {
-    std.debug.assert(wire.len >= HEADER_LEN + crypto.TAG_LEN);
-    const tag = wire[wire.len - crypto.TAG_LEN ..];
-    var mask: [HEADER_LEN]u8 = undefined;
-    crypto.headerMask(link_key, tag, &mask);
-    for (wire[0..HEADER_LEN], 0..) |*b, i| b.* ^= mask[i];
-}
-
-/// Reverse `obfuscateHeader` for a candidate sender holding `link_key`. Computes
-/// the de-mask pad from the (cleartext) tag, recovers the would-be header, and
-/// only commits — de-masking `wire`'s header IN PLACE — when the recovered header
-/// is self-consistent for this peer: `version == WIRE_VERSION` AND the embedded
-/// `key_id == expect_id`. A wrong key yields effectively random header bytes that
-/// clear both checks with probability < 2^-24, so trialing each configured peer's
-/// receive link key reliably resolves the real sender. The subsequent AEAD
-/// authentication in `decodeIngress` is the actual security gate: a (vanishingly
-/// rare) false pre-filter match simply fails there and the datagram is dropped,
-/// exactly like any other unauthenticated packet. Returns true and mutates `wire`
-/// on a match; returns false and leaves `wire` untouched otherwise. The caller
-/// guarantees `wire.len >= HEADER_LEN + crypto.TAG_LEN`.
-pub fn tryDeobfuscate(link_key: crypto.Key, expect_id: u32, wire: []u8) bool {
-    std.debug.assert(wire.len >= HEADER_LEN + crypto.TAG_LEN);
-    const tag = wire[wire.len - crypto.TAG_LEN ..];
-    var mask: [HEADER_LEN]u8 = undefined;
-    crypto.headerMask(link_key, tag, &mask);
-    if ((wire[0] ^ mask[0]) != WIRE_VERSION) return false;
-    const kid = std.mem.readInt(u16, wire[2..][0..2], .little) ^ std.mem.readInt(u16, mask[2..][0..2], .little);
-    if (@as(u32, kid) != expect_id) return false;
-    for (wire[0..HEADER_LEN], 0..) |*b, i| b.* ^= mask[i];
-    return true;
-}
-
-/// Parse, authenticate, then anti-replay check an inbound datagram against the
-/// receive session. Writes the recovered IP packet into `out` and returns its
-/// length, or `null` if the datagram must be dropped (malformed header,
-/// stale/zero epoch, auth failure, or replay).
-///
-/// The header `key_id` (bytes [2..4]) is NOT validated here: it is the caller's
-/// peer selector (see `parseKeyId`/`pumpUdpIngress`) and carries no meaning to
-/// the receive session, which has already been chosen by it. A wrong `key_id`
-/// selects a wrong key upstream and surfaces here as an authentication failure.
-///
-/// Session-epoch handling (issue #14) is forward-only: the highest
-/// authenticated epoch wins. A packet from an older epoch than the one in force
-/// is dropped before any crypto (cheap, and it rejects cross-session replay of a
-/// retired lifetime). A packet from a newer epoch, once authenticated, adopts
-/// that epoch and RESETS the replay window — this is what lets a one-sided
-/// sender restart re-establish a fresh accepted session instead of being stuck
-/// behind a window that ran ahead. Authentication always runs BEFORE any state
-/// is mutated, so a forged higher epoch (or sequence number) can never poison
-/// the session.
-pub fn decodeIngress(rx: *crypto.RxSession, datagram: []const u8, out: []u8) ?usize {
-    if (datagram.len < HEADER_LEN) return null;
-    if (datagram[0] != WIRE_VERSION) return null;
-    if (datagram[1] & ~FLAG_KEEPALIVE != 0) return null; // only the KEEPALIVE flag (bit 0) is defined; other bits reserved
-    const pkt_epoch = std.mem.readInt(u64, datagram[4..][0..8], .little);
-    if (pkt_epoch == 0) return null; // zero is the "no session" sentinel, never valid on the wire
-    const seq = std.mem.readInt(u64, datagram[12..][0..8], .little);
-
-    // Forward-only: a strictly older epoch than the one in force is a retired
-    // session (or a cross-epoch replay). Drop before spending any crypto.
-    if (rx.epoch != 0 and pkt_epoch < rx.epoch) return null;
-
-    // Steady state reuses the cached session key; a newer (or first) epoch
-    // derives a candidate key that is only committed after authentication.
-    const key = if (pkt_epoch == rx.epoch) rx.skey else crypto.deriveSessionKey(rx.link_key, pkt_epoch);
-
-    const ct = datagram[HEADER_LEN..];
-    const plen = crypto.open(key, seq, ct, out) catch return null; // silent drop on auth/truncation
-
-    // Authenticated: a newer epoch now supersedes the old session — adopt it and
-    // start a fresh replay window so the restarted sender's low sequence numbers
-    // are accepted again.
-    if (pkt_epoch > rx.epoch) {
-        rx.epoch = pkt_epoch;
-        rx.skey = key;
-        rx.window = .{};
-    }
-    if (!rx.window.accept(seq)) return null; // replay or too old -> drop
-    return plen;
 }
 
 /// Extract the IPv4 destination address (host byte order) after validating the
@@ -343,8 +158,8 @@ pub const Reactor = struct {
     /// Header obfuscation (traffic-analysis countermeasure). When true, every
     /// datagram's 20-byte cleartext header is XOR-masked on egress with a
     /// per-packet pad derived from the link key and the datagram's AEAD tag
-    /// (`obfuscateHeader`), and de-masked on ingress by trialing each peer's link
-    /// key (`tryDeobfuscate`), so the wire carries no fixed protocol fingerprint;
+    /// (`wire_v1.obfuscateHeader`), and de-masked on ingress by trialing each peer's link
+    /// key (`wire_v1.tryDeobfuscate`), so the wire carries no fixed protocol fingerprint;
     /// the spoke keepalive is also de-periodized (`nextKeepaliveDueNs`) so its
     /// cadence is not a fingerprint either. MUST be set identically on every mesh
     /// node (it is not negotiated — Subnetra performs no handshake): a mismatch
@@ -514,11 +329,12 @@ pub const Reactor = struct {
     /// buffer (idle between pump dispatches in the single-threaded loop).
     fn sendKeepalive(self: *Reactor) void {
         const hub = self.registry.findById(self.keepalive_peer_id) orelse return;
-        const wire_len = encodeKeepalive(&hub.tx, self.localKeyId(), &self.tx);
-        if (self.obfuscate) obfuscateHeader(hub.tx.link_key, self.tx[0..wire_len]);
+        const endpoint = hub.endpoint orelse return;
+        const wire_len = wire_v1.encodeKeepalive(&hub.tx, self.localKeyId(), &self.tx);
+        if (self.obfuscate) wire_v1.obfuscateHeader(hub.tx.link_key, self.tx[0..wire_len]);
         // Leave by the socket the hub was last heard on so the keepalive refreshes
         // the SAME NAT pinhole the data path uses (cold-start uses the primary).
-        if (self.sendTo(self.udp_fds[hub.rx_fd_index], hub.endpoint, self.tx[0..wire_len])) self.cInc("keepalive_tx");
+        if (self.sendTo(self.udp_fds[hub.rx_fd_index], endpoint, self.tx[0..wire_len])) self.cInc("keepalive_tx");
     }
 
     inline fn cInc(self: *Reactor, comptime field: []const u8) void {
@@ -560,7 +376,7 @@ pub const Reactor = struct {
                 self.cInc("drop_tun_unknown_target");
                 continue; // unknown target
             };
-            if (pkt.len > MAX_PLAINTEXT) {
+            if (pkt.len > wire_v1.MAX_PLAINTEXT) {
                 self.cInc("drop_tun_oversized");
                 continue; // oversized -> drop
             }
@@ -577,16 +393,9 @@ pub const Reactor = struct {
         self.flushEgress();
     }
 
-    /// Drain the UDP fd: filter by source endpoint, authenticate + anti-replay
-    /// with the source peer's key, enforce inner-source binding, then route by
-    /// the policy `target` — deliver to the local TUN, or relay to another peer
-    /// (hub behaviour). Loops until EAGAIN.
-    /// Drain the UDP fd in batches: one `recvmmsg` pulls up to `UdpBatch.N`
-    /// datagrams (issue #100), then each is authenticated + anti-replayed +
-    /// routed individually by `processIngress` exactly as before — batching is
-    /// purely I/O amortization, never a semantics change (iron law #8). Relays /
-    /// forwards produced during the drain are coalesced and flushed with one
-    /// `sendmmsg`. Loops until the socket is drained (recvmmsg would block).
+    /// Drain the UDP socket until EAGAIN. On Linux each `recvmmsg` pulls up to
+    /// `UdpBatch.N` datagrams, which are authenticated and routed individually;
+    /// egress is coalesced into `sendmmsg` batches.
     pub fn pumpUdpIngress(self: *Reactor, fd: sys.fd_t, fd_index: usize) void {
         // Refill the obfuscation full-scan budget (issue #174): each drain may
         // spend at most OBFS_SCAN_BUDGET full-registry key trials on datagrams
@@ -607,100 +416,35 @@ pub const Reactor = struct {
         self.flushEgress();
     }
 
-    /// Resolve the sender peer for an inbound datagram. With obfuscation off this
-    /// is the cheap O(1) header read: the cleartext `key_id` selects the peer.
-    /// With obfuscation on the selector is masked, so selection is a trial
-    /// de-mask (`tryDeobfuscate`, one keyed hash per candidate): the real
-    /// sender's key reproduces the pad, recovering a self-consistent header,
-    /// which is then de-masked IN PLACE so the shared decode path downstream sees
-    /// a cleartext header. To keep that trial from being an O(peers) scan per
-    /// datagram (issue #174 — off-path junk would amplify into MAX_PEERS keyed
-    /// hashes each), the peer whose CURRENT endpoint matches the datagram's
-    /// source (`src`) is tried first: steady-state traffic — including a
-    /// previously-roamed peer, whose learned endpoint is what `findByAddr`
-    /// matches — resolves with ONE keyed hash. Only a datagram from an unknown
-    /// source endpoint falls back to the full scan, and those scans are metered
-    /// by `obfs_scan_budget` per drain; a datagram that needs a scan after the
-    /// budget is spent is dropped for this drain (`drop_udp_scan_budget`) — a
-    /// real roaming peer simply retries next drain, junk stays cheap forever.
-    /// Returns null and bumps the matching drop counter when the datagram is too
-    /// short or no configured peer claims it.
-    fn selectIngressPeer(self: *Reactor, dgram: []u8, src: sys.sockaddr.in) ?*peer.Peer {
-        if (self.obfuscate) {
-            if (dgram.len < HEADER_LEN + crypto.TAG_LEN) {
-                self.cInc("drop_udp_auth_or_invalid"); // too short to hold an obfuscated header + tag
-                return null;
-            }
-            // Fast path: the peer we last heard from this endpoint (address
-            // comparisons only — no crypto). Its key either claims the datagram
-            // (one keyed hash, the steady state) or the datagram is not from the
-            // peer it appears to be from and must survive the metered full scan
-            // below like any other unknown-source datagram.
-            const hint = self.registry.findByAddr(src.addr, src.port);
-            if (hint) |p| {
-                if (tryDeobfuscate(p.rx.link_key, p.id, dgram)) return p;
-            }
-            if (self.obfs_scan_budget == 0) {
-                self.cInc("drop_udp_scan_budget"); // scan budget spent this drain
-                return null;
-            }
-            self.obfs_scan_budget -= 1;
-            var i: usize = 0;
-            while (i < self.registry.len) : (i += 1) {
-                const p = &self.registry.peers[i];
-                if (hint == p) continue; // already tried on the fast path
-                if (tryDeobfuscate(p.rx.link_key, p.id, dgram)) return p;
-            }
-            self.cInc("drop_udp_unknown_peer"); // no peer's link key recovers a valid header
-            return null;
-        }
-        const key_id = parseKeyId(dgram) orelse {
-            self.cInc("drop_udp_auth_or_invalid"); // too short to hold a header
-            return null;
-        };
-        return self.registry.findById(key_id) orelse {
-            self.cInc("drop_udp_unknown_peer"); // key_id matches no configured peer
-            return null;
-        };
-    }
-
     /// Authenticate, anti-replay, inner-source-bind, and route ONE inbound
     /// datagram (`dgram`, received from `src`): deliver to the local TUN, refresh
     /// a keepalive, or stage a relay to another peer. Factored out of the batch
     /// drain in `pumpUdpIngress` so the per-packet security path is identical
     /// whether a batch holds one datagram or `UdpBatch.N` of them.
     fn processIngress(self: *Reactor, dgram: []u8, src: sys.sockaddr.in, fd_index: usize) void {
-        // Identity selector (issue #34): the candidate peer is chosen by the
-        // header `key_id` (the sender's mesh id), NOT by source endpoint — a
-        // NATed/roaming spoke may legitimately arrive from an unexpected
-        // endpoint. This selection is only a HINT until the datagram
-        // authenticates below; a wrong/forged key_id fails authentication. When
-        // header obfuscation is on, the selector is masked, so `selectIngressPeer`
-        // trial-de-masks the header in place first — source-endpoint fast path,
-        // then a budget-metered full scan (issue #174; see below).
-        const src_peer = self.selectIngressPeer(dgram, src) orelse return; // drop counter bumped inside
+        // A known UDP source is only a candidate-key hint, never authority.
+        const selected = if (self.obfuscate)
+            wire_v1.selectMaskedPeer(self.registry, dgram, src, &self.obfs_scan_budget)
+        else
+            wire_v1.selectClearPeer(self.registry, dgram);
+        const src_peer = selected catch |err| {
+            switch (err) {
+                error.TooShort => self.cInc("drop_udp_auth_or_invalid"),
+                error.UnknownPeer => self.cInc("drop_udp_unknown_peer"),
+                error.ScanBudgetExhausted => self.cInc("drop_udp_scan_budget"),
+            }
+            return;
+        };
 
-        const plen = decodeIngress(&src_peer.rx, dgram, &self.tx) orelse {
+        const plen = wire_v1.decodeIngress(&src_peer.rx, dgram, &self.tx) orelse {
             self.cInc("drop_udp_auth_or_invalid");
             return;
         };
 
-        // Multi-port return path: the datagram has authenticated (and passed the
-        // anti-replay window) inside `decodeIngress`, so it is genuinely
-        // `src_peer`. Remember WHICH local socket it arrived on so every reply /
-        // relay to this peer egresses by the same socket — the source port then
-        // matches the NAT pinhole the peer punched, which restricted-cone and
-        // symmetric NATs require. Gated on authentication so a forged datagram
-        // cannot redirect a peer's return socket.
-        src_peer.rx_fd_index = fd_index;
-
-        // Keepalive (issue #96): the datagram has authenticated AND passed the
-        // anti-replay window inside `decodeIngress`, so it is genuinely
-        // `src_peer` and not a replay. A keepalive carries NO inner packet, so it
-        // refreshes the learned endpoint + `last_seen` and is then dropped before
-        // any inner-IPv4 parsing or routing.
-        if (dgram[1] & FLAG_KEEPALIVE != 0) {
-            self.maybeLearnEndpoint(src_peer, src);
+        // An authenticated, unreplayed keepalive already passed the empty-body
+        // check in the codec. It refreshes the return path without TUN delivery.
+        if (dgram[1] & wire_v1.FLAG_KEEPALIVE != 0) {
+            self.learnReturnPath(src_peer, src, fd_index);
             self.cInc("keepalive_rx");
             return;
         }
@@ -721,7 +465,7 @@ pub const Reactor = struct {
         // it is genuinely `src_peer`. Learn its current endpoint so replies / hub
         // relays follow a roamed/NATed spoke. Gated on full decode + the spoof
         // check, so a replayed/forged/spoofed packet can never move the endpoint.
-        self.maybeLearnEndpoint(src_peer, src);
+        self.learnReturnPath(src_peer, src, fd_index);
 
         const dst = ipv4Dst(pkt) orelse {
             self.cInc("drop_udp_not_ipv4");
@@ -756,7 +500,7 @@ pub const Reactor = struct {
             self.cInc("drop_udp_no_reflect");
             return; // no-reflect guard
         }
-        if (pkt.len > MAX_PLAINTEXT) {
+        if (pkt.len > wire_v1.MAX_PLAINTEXT) {
             self.cInc("drop_udp_oversized");
             return;
         }
@@ -774,17 +518,21 @@ pub const Reactor = struct {
     /// (issue #100). Flushes first if the batch is full, so a long drain still
     /// bounds the staged set at `UdpBatch.N`. The actual transmission and counter
     /// attribution happen in `flushEgress`.
-    fn stageEgress(self: *Reactor, dst_peer: *peer.Peer, pkt: []const u8, tag: u8) void {
+    fn stageEgress(self: *Reactor, dst_peer: *peer.Peer, pkt: []const u8, comptime tag: u8) void {
+        const endpoint = dst_peer.endpoint orelse {
+            self.cInc(if (tag == TAG_RELAY) "drop_udp_no_endpoint" else "drop_tun_no_endpoint");
+            return;
+        };
         if (self.udp.isFull()) self.flushEgress();
         const buf = self.udp.nextOutBuf();
-        const wire_len = encodeEgress(&dst_peer.tx, self.localKeyId(), pkt, buf);
+        const wire_len = wire_v1.encodeEgress(&dst_peer.tx, self.localKeyId(), pkt, buf);
         // Mask the cleartext header before it leaves the box so the wire shows no
         // fixed protocol fingerprint; the de-mask key is this link's tx key, which
         // the receiver mirrors as its rx key for us.
-        if (self.obfuscate) obfuscateHeader(dst_peer.tx.link_key, buf[0..wire_len]);
+        if (self.obfuscate) wire_v1.obfuscateHeader(dst_peer.tx.link_key, buf[0..wire_len]);
         // Egress out the socket this peer was last heard on (NAT-correct return
         // path); cold-start before any rx defaults to the primary socket (index 0).
-        self.udp.commitOut(wire_len, dst_peer.endpoint, self.udp_fds[dst_peer.rx_fd_index], tag);
+        self.udp.commitOut(wire_len, endpoint, self.udp_fds[dst_peer.rx_fd_index], tag);
     }
 
     /// Transmit all staged datagrams with one `sendmmsg` (macOS: a `sendto` loop)
@@ -848,21 +596,18 @@ pub const Reactor = struct {
         return @intCast(self.registry.local_id);
     }
 
-    /// Update a peer's learned UDP endpoint from an authenticated datagram's
-    /// source (issue #34). MUST be called only after the datagram has fully
-    /// authenticated (decode + anti-replay), so an unauthenticated or replayed
-    /// packet can never move the endpoint. For a routed data packet the caller
-    /// also applies the inner-source binding check first; a keepalive (issue #96)
-    /// carries no inner packet, so its authenticity rests entirely on auth+replay
-    /// and it skips that check. The endpoint is runtime state only — it is never
+    /// Learn the remote address and the local arrival socket together, after
+    /// auth + replay checks and either a source-checked packet or a valid empty
+    /// keepalive. Preserve the local port on egress for NAT. Neither field is
     /// written back to config.
-    fn maybeLearnEndpoint(self: *Reactor, p: *peer.Peer, src: sys.sockaddr.in) void {
+    fn learnReturnPath(self: *Reactor, p: *peer.Peer, src: sys.sockaddr.in, fd_index: usize) void {
         p.last_seen_wall_ns = wallNs();
-        if (p.endpoint.addr != src.addr or p.endpoint.port != src.port) {
-            p.endpoint.addr = src.addr;
-            p.endpoint.port = src.port;
-            self.cInc("udp_endpoint_learned");
+        p.rx_fd_index = fd_index;
+        if (p.endpoint) |old| {
+            if (old.addr == src.addr and old.port == src.port) return;
         }
+        p.endpoint = src;
+        self.cInc("udp_endpoint_learned");
     }
 };
 
@@ -890,198 +635,11 @@ fn monoNs() u64 {
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
-test "WireHeader is 20 bytes" {
-    try std.testing.expectEqual(@as(usize, 20), HEADER_LEN);
-}
-
 test "egress: v1 raw_direct works, v2 modes return NotImplemented" {
     try egress(.raw_direct, &.{});
     try std.testing.expectError(EgressError.NotImplemented, egress(.kcp_arq, &.{}));
     try std.testing.expectError(EgressError.NotImplemented, egress(.fec_xor, &.{}));
     try std.testing.expectEqual(@as(u16, 1452), mtuFor(.raw_direct));
-}
-
-test "codec: encodeEgress -> decodeIngress roundtrips the IP packet" {
-    const key: crypto.Key = [_]u8{0x11} ** crypto.KEY_LEN;
-    var tx = crypto.TxSession.init(key, 0x1700_0000_0000_0001);
-    var rx = crypto.RxSession.init(key);
-
-    const ip_pkt = [_]u8{ 0x45, 0, 0, 28 } ++ [_]u8{0} ** 12 ++ [_]u8{ 10, 0, 0, 2 } ++ [_]u8{0} ** 8;
-    var wire: [MAX_WIRE]u8 = undefined;
-    const wlen = encodeEgress(&tx, 2, &ip_pkt, &wire);
-    try std.testing.expectEqual(HEADER_LEN + ip_pkt.len + crypto.TAG_LEN, wlen);
-    try std.testing.expectEqual(WIRE_VERSION, wire[0]);
-
-    var out: [MAX_PLAINTEXT]u8 = undefined;
-    const plen = decodeIngress(&rx, wire[0..wlen], &out) orelse return error.UnexpectedDrop;
-    try std.testing.expectEqualSlices(u8, &ip_pkt, out[0..plen]);
-    // The receiver adopted the sender's epoch.
-    try std.testing.expectEqual(@as(u64, 0x1700_0000_0000_0001), rx.epoch);
-}
-
-test "obfuscation: masks the header on the wire and de-masks back to a decodable datagram" {
-    const psk: crypto.Key = [_]u8{0x33} ** crypto.KEY_LEN;
-    const from_id: u16 = 2;
-    // Sender tx key for direction (2 -> 1) equals the receiver's rx key for the
-    // same ordered pair (see crypto.deriveLinkKey / peer.add), so both ends derive
-    // the same obfuscation pad.
-    const link = crypto.deriveLinkKey(psk, from_id, 1);
-    var tx = crypto.TxSession.init(link, 0x1700_0000_0000_0001);
-
-    const ip_pkt = [_]u8{ 0x45, 0, 0, 28 } ++ [_]u8{0} ** 12 ++ [_]u8{ 10, 0, 0, 2 } ++ [_]u8{0} ** 8;
-    var wire: [MAX_WIRE]u8 = undefined;
-    const wlen = encodeEgress(&tx, from_id, &ip_pkt, &wire);
-
-    // Snapshot the cleartext header and body, then obfuscate the header in place.
-    var clear_header: [HEADER_LEN]u8 = undefined;
-    @memcpy(&clear_header, wire[0..HEADER_LEN]);
-    var clear_body: [MAX_WIRE]u8 = undefined;
-    @memcpy(clear_body[0 .. wlen - HEADER_LEN], wire[HEADER_LEN..wlen]);
-    obfuscateHeader(link, wire[0..wlen]);
-
-    // The header no longer carries its fixed fingerprint (the constant version
-    // byte, repeated epoch, low seq) — it differs from the cleartext header.
-    try std.testing.expect(!std.mem.eql(u8, &clear_header, wire[0..HEADER_LEN]));
-    // The body (ciphertext + tag) is untouched: only the 20-byte header is masked,
-    // so the trailing tag stays clear for the receiver to derive the de-mask pad.
-    try std.testing.expectEqualSlices(u8, clear_body[0 .. wlen - HEADER_LEN], wire[HEADER_LEN..wlen]);
-
-    // The matching peer key recovers the header in place...
-    try std.testing.expect(tryDeobfuscate(link, from_id, wire[0..wlen]));
-    try std.testing.expectEqualSlices(u8, &clear_header, wire[0..HEADER_LEN]);
-
-    // ...and the recovered datagram decodes to the original inner packet.
-    var rx = crypto.RxSession.init(link);
-    var out: [MAX_PLAINTEXT]u8 = undefined;
-    const plen = decodeIngress(&rx, wire[0..wlen], &out) orelse return error.UnexpectedDrop;
-    try std.testing.expectEqualSlices(u8, &ip_pkt, out[0..plen]);
-}
-
-test "obfuscation: tryDeobfuscate rejects a wrong key or a mismatched id without mutating" {
-    const psk: crypto.Key = [_]u8{0x44} ** crypto.KEY_LEN;
-    const from_id: u16 = 7;
-    const link = crypto.deriveLinkKey(psk, from_id, 3);
-    var tx = crypto.TxSession.init(link, 0x1700_0000_0000_0009);
-
-    const ip_pkt = [_]u8{ 0x45, 0, 0, 20 } ++ [_]u8{0} ** 16;
-    var wire: [MAX_WIRE]u8 = undefined;
-    const wlen = encodeEgress(&tx, from_id, &ip_pkt, &wire);
-    obfuscateHeader(link, wire[0..wlen]);
-
-    var snapshot: [MAX_WIRE]u8 = undefined;
-    @memcpy(snapshot[0..wlen], wire[0..wlen]);
-
-    // Wrong link key: the recovered header is garbage, so no commit and no mutation.
-    const wrong_link = crypto.deriveLinkKey(psk, 8, 3);
-    try std.testing.expect(!tryDeobfuscate(wrong_link, from_id, wire[0..wlen]));
-    try std.testing.expectEqualSlices(u8, snapshot[0..wlen], wire[0..wlen]);
-
-    // Right key but the wrong expected id (header key_id won't match): reject, no mutation.
-    try std.testing.expect(!tryDeobfuscate(link, 999, wire[0..wlen]));
-    try std.testing.expectEqualSlices(u8, snapshot[0..wlen], wire[0..wlen]);
-
-    // Right key and id: accept and de-mask in place.
-    try std.testing.expect(tryDeobfuscate(link, from_id, wire[0..wlen]));
-}
-
-test "codec: decodeIngress drops tampered, replayed, and malformed datagrams" {
-    const key: crypto.Key = [_]u8{0x22} ** crypto.KEY_LEN;
-    var tx = crypto.TxSession.init(key, 0x1700_0000_0000_0001);
-
-    const ip_pkt = [_]u8{ 0x45, 0, 0, 20 } ++ [_]u8{0} ** 16;
-    var wire: [MAX_WIRE]u8 = undefined;
-    const wlen = encodeEgress(&tx, 2, &ip_pkt, &wire);
-    var out: [MAX_PLAINTEXT]u8 = undefined;
-
-    // Tampered ciphertext -> auth fails -> drop, and the replay window must not
-    // have advanced (a fresh valid copy still decodes afterwards).
-    var rx = crypto.RxSession.init(key);
-    var tampered = wire;
-    tampered[wlen - 1] ^= 0xFF;
-    try std.testing.expect(decodeIngress(&rx, tampered[0..wlen], &out) == null);
-    try std.testing.expect(decodeIngress(&rx, wire[0..wlen], &out) != null);
-
-    // Replay of the same seq is dropped the second time.
-    try std.testing.expect(decodeIngress(&rx, wire[0..wlen], &out) == null);
-
-    // Wrong version byte -> drop.
-    var badver = wire;
-    badver[0] = 2;
-    try std.testing.expect(decodeIngress(&rx, badver[0..wlen], &out) == null);
-
-    // Set a still-reserved flag bit (bit 1) -> drop. Bit 0 is now KEEPALIVE and
-    // is accepted; every other bit remains reserved and must be rejected.
-    var badflags = wire;
-    badflags[1] = 0b0000_0010;
-    try std.testing.expect(decodeIngress(&rx, badflags[0..wlen], &out) == null);
-
-    // Zero epoch (the "no session" sentinel) -> drop.
-    var badepoch = wire;
-    std.mem.writeInt(u64, badepoch[4..][0..8], 0, .little);
-    try std.testing.expect(decodeIngress(&rx, badepoch[0..wlen], &out) == null);
-
-    // Too short for a header -> drop.
-    try std.testing.expect(decodeIngress(&rx, wire[0 .. HEADER_LEN - 1], &out) == null);
-}
-
-test "codec: session epoch is forward-only (stale dropped, newer resets window)" {
-    const key: crypto.Key = [_]u8{0x33} ** crypto.KEY_LEN;
-    const ip_pkt = [_]u8{ 0x45, 0, 0, 20 } ++ [_]u8{0} ** 16;
-    var out: [MAX_PLAINTEXT]u8 = undefined;
-    var rx = crypto.RxSession.init(key);
-
-    // Session 1 (epoch E1) sends a few packets; the receiver advances its window.
-    var tx1 = crypto.TxSession.init(key, 1_700_000_000_000_000_000);
-    var w1a: [MAX_WIRE]u8 = undefined;
-    var w1b: [MAX_WIRE]u8 = undefined;
-    const l1a = encodeEgress(&tx1, 2, &ip_pkt, &w1a); // seq 1
-    const l1b = encodeEgress(&tx1, 2, &ip_pkt, &w1b); // seq 2
-    try std.testing.expect(decodeIngress(&rx, w1a[0..l1a], &out) != null);
-    try std.testing.expect(decodeIngress(&rx, w1b[0..l1b], &out) != null);
-    try std.testing.expectEqual(@as(u64, 1_700_000_000_000_000_000), rx.epoch);
-
-    // The sender restarts: session 2 (a later epoch) restarts seq at 1. Without
-    // the epoch reset this seq-1 packet would be rejected as a replay; with it,
-    // the newer epoch is adopted and the window resets, so it is accepted.
-    var tx2 = crypto.TxSession.init(key, 1_700_000_000_000_000_500);
-    var w2: [MAX_WIRE]u8 = undefined;
-    const l2 = encodeEgress(&tx2, 2, &ip_pkt, &w2); // seq 1 again, new epoch
-    try std.testing.expect(decodeIngress(&rx, w2[0..l2], &out) != null);
-    try std.testing.expectEqual(@as(u64, 1_700_000_000_000_000_500), rx.epoch);
-
-    // A leftover packet from the retired session 1 (older epoch) is now dropped,
-    // defeating cross-epoch replay of the previous lifetime.
-    var w1c: [MAX_WIRE]u8 = undefined;
-    const l1c = encodeEgress(&tx1, 2, &ip_pkt, &w1c); // session 1, seq 3
-    try std.testing.expect(decodeIngress(&rx, w1c[0..l1c], &out) == null);
-
-    // Replay within the live session 2 is still rejected.
-    try std.testing.expect(decodeIngress(&rx, w2[0..l2], &out) == null);
-}
-
-test "keepalive: encodeKeepalive seals an empty KEEPALIVE-flagged datagram (issue #96)" {
-    const psk: crypto.Key = [_]u8{0x55} ** crypto.KEY_LEN;
-    const link = crypto.deriveLinkKey(psk, 2, 1);
-    var tx = crypto.TxSession.init(link, TEST_EPOCH);
-    var rx = crypto.RxSession.init(link);
-
-    var wire: [MAX_WIRE]u8 = undefined;
-    const wlen = encodeKeepalive(&tx, 2, &wire);
-    // A keepalive is exactly a header + a tag over an empty body — no inner packet.
-    try std.testing.expectEqual(@as(usize, HEADER_LEN + crypto.TAG_LEN), wlen);
-    try std.testing.expectEqual(WIRE_VERSION, wire[0]);
-    try std.testing.expect(wire[1] & FLAG_KEEPALIVE != 0);
-
-    // It authenticates and decodes to a zero-length plaintext (carries no packet).
-    var out: [MAX_PLAINTEXT]u8 = undefined;
-    const plen = decodeIngress(&rx, wire[0..wlen], &out);
-    try std.testing.expectEqual(@as(?usize, 0), plen);
-
-    // Tampering the sealed body still fails authentication like any datagram.
-    var tampered = wire;
-    tampered[HEADER_LEN] ^= 0xFF;
-    var rx2 = crypto.RxSession.init(link);
-    try std.testing.expect(decodeIngress(&rx2, tampered[0..wlen], &out) == null);
 }
 
 test "keepalive: keepaliveTimeoutMs reflects the schedule (issue #96)" {
@@ -1183,8 +741,96 @@ fn fakeAddr(port: u16) sys.sockaddr.in {
     return .{ .family = sys.AF.INET, .port = std.mem.nativeToBig(u16, port), .addr = 0x0100007f };
 }
 
-fn sameEndpoint(a: sys.sockaddr.in, b: sys.sockaddr.in) bool {
+fn sameEndpoint(endpoint: ?sys.sockaddr.in, b: sys.sockaddr.in) bool {
+    const a = endpoint orelse return false;
     return a.addr == b.addr and a.port == b.port;
+}
+
+test "return path changes only for source-checked data or an empty keepalive" {
+    const psk: crypto.Key = [_]u8{0x73} ** crypto.KEY_LEN;
+    const seed = fakeAddr(2000);
+    const moved = fakeAddr(2001);
+    const other = fakeAddr(2002);
+    const link = crypto.deriveLinkKey(psk, 2, 1);
+    const bound = try policy.parseCidr("10.0.0.2/32");
+    const spoof = ipPkt(.{ 10, 0, 0, 9 }, .{ 10, 0, 0, 1 });
+
+    for ([_]bool{ false, true }) |masked| {
+        var registry = peer.PeerRegistry.init(1);
+        const p = try registry.add(psk, 2, seed, bound, TEST_EPOCH);
+        var tree = policy.PolicyTree{ .entries = &.{} };
+        var active = policy.ActiveTree.init(&tree);
+        var r = Reactor.init(-1, -1, null, &active, &registry);
+        r.obfuscate = masked;
+        var counters: stats.Counters = .{};
+        r.counters = &counters;
+        var tx = crypto.TxSession.init(link, TEST_EPOCH);
+        var wire: [wire_v1.MAX_WIRE]u8 = undefined;
+
+        const n = wire_v1.encodeEgress(&tx, 2, &spoof, &wire);
+        if (masked) wire_v1.obfuscateHeader(link, wire[0..n]);
+        r.processIngress(wire[0..n], moved, 1);
+        try std.testing.expectEqual(@as(u64, 1), counters.drop_udp_spoof);
+        try std.testing.expect(sameEndpoint(p.endpoint, seed));
+        try std.testing.expectEqual(@as(usize, 0), p.rx_fd_index);
+
+        const bad = wire_v1.encodeEgress(&tx, 2, &spoof, &wire);
+        wire[1] = wire_v1.FLAG_KEEPALIVE; // not a v1 keepalive: body is not empty
+        if (masked) wire_v1.obfuscateHeader(link, wire[0..bad]);
+        r.processIngress(wire[0..bad], moved, 1);
+        try std.testing.expectEqual(@as(u64, 1), counters.drop_udp_auth_or_invalid);
+        try std.testing.expectEqual(@as(u64, 0), counters.keepalive_rx);
+        try std.testing.expect(sameEndpoint(p.endpoint, seed));
+
+        const ka = wire_v1.encodeKeepalive(&tx, 2, &wire);
+        if (masked) wire_v1.obfuscateHeader(link, wire[0..ka]);
+        var duplicate: [wire_v1.MAX_WIRE]u8 = undefined;
+        @memcpy(duplicate[0..ka], wire[0..ka]);
+        r.processIngress(wire[0..ka], moved, 1);
+        r.processIngress(duplicate[0..ka], other, 0);
+        try std.testing.expectEqual(@as(u64, 1), counters.keepalive_rx);
+        try std.testing.expectEqual(@as(u64, 2), counters.drop_udp_auth_or_invalid);
+        try std.testing.expectEqual(@as(u64, 0), counters.tun_tx_packets);
+        try std.testing.expectEqual(@as(u64, 1), counters.udp_endpoint_learned);
+        try std.testing.expect(sameEndpoint(p.endpoint, moved));
+        try std.testing.expectEqual(@as(usize, 1), p.rx_fd_index);
+    }
+}
+
+test "a pending hub link drops without sealing or buffering packets" {
+    const psk: crypto.Key = [_]u8{0x74} ** crypto.KEY_LEN;
+    var registry = peer.PeerRegistry.init(1);
+    const pending = try registry.add(psk, 2, null, try policy.parseCidr("10.0.0.2/32"), TEST_EPOCH);
+    const other = try registry.add([_]u8{0x75} ** crypto.KEY_LEN, 3, null, try policy.parseCidr("10.0.0.3/32"), TEST_EPOCH);
+    try std.testing.expect(registry.findByAddr(0, 0) == null);
+    var tree = policy.PolicyTree{ .entries = &.{} };
+    var active = policy.ActiveTree.init(&tree);
+    var r = Reactor.init(-1, -1, null, &active, &registry);
+    var counters: stats.Counters = .{};
+    r.counters = &counters;
+    const pkt = ipPkt(.{ 10, 0, 0, 1 }, .{ 10, 0, 0, 2 });
+    r.stageEgress(pending, &pkt, Reactor.TAG_TUN_FWD);
+    r.stageEgress(pending, &pkt, Reactor.TAG_RELAY);
+    try std.testing.expectEqual(@as(usize, 0), r.udp.pending());
+    try std.testing.expectEqual(@as(u64, 1), pending.tx.counter.value);
+    try std.testing.expectEqual(@as(u64, 1), counters.drop_tun_no_endpoint);
+    try std.testing.expectEqual(@as(u64, 1), counters.drop_udp_no_endpoint);
+
+    var wire: [wire_v1.MAX_WIRE]u8 = undefined;
+    var bad = crypto.TxSession.init(other.rx.link_key, TEST_EPOCH);
+    const invalid = wire_v1.encodeKeepalive(&bad, 2, &wire);
+    r.processIngress(wire[0..invalid], fakeAddr(2000), 0);
+    try std.testing.expectEqual(@as(u64, 1), counters.drop_udp_auth_or_invalid);
+    try std.testing.expect(pending.endpoint == null and other.endpoint == null);
+
+    var tx = crypto.TxSession.init(pending.rx.link_key, TEST_EPOCH);
+    const data = ipPkt(.{ 10, 0, 0, 2 }, .{ 10, 0, 0, 1 });
+    const n = wire_v1.encodeEgress(&tx, 2, &data, &wire);
+    r.processIngress(wire[0..n], fakeAddr(2001), 0);
+    try std.testing.expect(sameEndpoint(pending.endpoint, fakeAddr(2001)));
+    r.stageEgress(pending, &pkt, Reactor.TAG_TUN_FWD);
+    try std.testing.expectEqual(@as(usize, 1), r.udp.pending());
+    try std.testing.expect(other.endpoint == null);
 }
 
 test "pump: TUN->UDP seals to the policy-selected peer" {
@@ -1229,15 +875,15 @@ test "pump: TUN->UDP seals to the policy-selected peer" {
     try std.testing.expectEqual(@as(u64, 1), ctr.udp_tx_packets);
     try std.testing.expect(ctr.udp_tx_bytes > 0);
 
-    var buf: [MAX_WIRE]u8 = undefined;
+    var buf: [wire_v1.MAX_WIRE]u8 = undefined;
     const rc = sys.recvfrom(udp_a, &buf, buf.len, 0, null, null);
     try std.testing.expect(sys.errno(rc) == .SUCCESS);
 
     // Peer A decodes with its rx key for traffic from the hub: derive(psk, 1, 2).
     const a_rx_key = crypto.deriveLinkKey(psk, 1, 2);
     var a_rx = crypto.RxSession.init(a_rx_key);
-    var out: [MAX_PLAINTEXT]u8 = undefined;
-    const plen = decodeIngress(&a_rx, buf[0..@intCast(rc)], &out) orelse return error.UnexpectedDrop;
+    var out: [wire_v1.MAX_PLAINTEXT]u8 = undefined;
+    const plen = wire_v1.decodeIngress(&a_rx, buf[0..@intCast(rc)], &out) orelse return error.UnexpectedDrop;
     try std.testing.expectEqualSlices(u8, &ip_pkt, out[0..plen]);
 
     // A packet whose destination has no route is dropped (no default peer).
@@ -1292,12 +938,12 @@ test "pump: obfuscated ingress trial-selects the sender, de-masks, and delivers 
     const a_tx_key = crypto.deriveLinkKey(psk, 2, 1); // spoke A -> hub direction
     var a_tx = crypto.TxSession.init(a_tx_key, TEST_EPOCH);
     const legit = ipPkt(.{ 10, 0, 0, 2 }, .{ 10, 0, 0, 1 });
-    var wire: [MAX_WIRE]u8 = undefined;
-    var buf: [MAX_PLAINTEXT]u8 = undefined;
+    var wire: [wire_v1.MAX_WIRE]u8 = undefined;
+    var buf: [wire_v1.MAX_PLAINTEXT]u8 = undefined;
 
     // A obfuscates its datagram exactly as an obfuscation-enabled spoke would.
-    const wl = encodeEgress(&a_tx, 2, &legit, &wire);
-    obfuscateHeader(a_tx_key, wire[0..wl]);
+    const wl = wire_v1.encodeEgress(&a_tx, 2, &legit, &wire);
+    wire_v1.obfuscateHeader(a_tx_key, wire[0..wl]);
     _ = sys.sendto(udp_a, &wire, wl, 0, @ptrCast(@constCast(&hub_addr)), @sizeOf(sys.sockaddr.in));
     r.pumpUdpIngress(r.udp_fds[0], 0);
 
@@ -1312,7 +958,7 @@ test "pump: obfuscated ingress trial-selects the sender, de-masks, and delivers 
     // peer, so it is dropped and never reaches the TUN.
     var a_tx2 = crypto.TxSession.init(a_tx_key, TEST_EPOCH);
     a_tx2.counter.value = 9; // a fresh, unseen seq
-    const wl_plain = encodeEgress(&a_tx2, 2, &legit, &wire);
+    const wl_plain = wire_v1.encodeEgress(&a_tx2, 2, &legit, &wire);
     _ = sys.sendto(udp_a, &wire, wl_plain, 0, @ptrCast(@constCast(&hub_addr)), @sizeOf(sys.sockaddr.in));
     r.pumpUdpIngress(r.udp_fds[0], 0);
     try std.testing.expect(sys.errno(sys.read(pipe_fds[0], &buf, buf.len)) == .AGAIN);
@@ -1329,7 +975,7 @@ test "pump: obfuscated ingress trial-selects the sender, de-masks, and delivers 
     try std.testing.expectEqual(@as(u64, 1), ctr.drop_udp_auth_or_invalid);
 }
 
-test "pump: obfuscated ingress fast path is O(1), roaming pays one scan, junk is budget-capped (issue #174)" {
+test "pump: obfuscated ingress fast path preserves the scan budget and roaming spends it (issue #174)" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     const psk: crypto.Key = [_]u8{0x35} ** crypto.KEY_LEN;
@@ -1370,14 +1016,14 @@ test "pump: obfuscated ingress fast path is O(1), roaming pays one scan, junk is
     const a_tx_key = crypto.deriveLinkKey(psk, 2, 1); // spoke A -> hub direction
     var a_tx = crypto.TxSession.init(a_tx_key, TEST_EPOCH);
     const legit = ipPkt(.{ 10, 0, 0, 2 }, .{ 10, 0, 0, 1 });
-    var wire: [MAX_WIRE]u8 = undefined;
-    var buf: [MAX_PLAINTEXT]u8 = undefined;
+    var wire: [wire_v1.MAX_WIRE]u8 = undefined;
+    var buf: [wire_v1.MAX_PLAINTEXT]u8 = undefined;
 
     // 1. Steady state: A sends from its registered endpoint. The source-endpoint
     //    fast path resolves it with ONE keyed trial — the full-scan budget is
     //    untouched and the packet is delivered.
-    var wl = encodeEgress(&a_tx, 2, &legit, &wire);
-    obfuscateHeader(a_tx_key, wire[0..wl]);
+    var wl = wire_v1.encodeEgress(&a_tx, 2, &legit, &wire);
+    wire_v1.obfuscateHeader(a_tx_key, wire[0..wl]);
     _ = sys.sendto(udp_a, &wire, wl, 0, @ptrCast(@constCast(&hub_addr)), @sizeOf(sys.sockaddr.in));
     r.pumpUdpIngress(r.udp_fds[0], 0);
     try std.testing.expect(sys.errno(sys.read(pipe_fds[0], &buf, buf.len)) == .SUCCESS);
@@ -1386,8 +1032,8 @@ test "pump: obfuscated ingress fast path is O(1), roaming pays one scan, junk is
     // 2. Roaming: A sends from an endpoint no peer currently owns. The fast path
     //    misses, ONE budgeted full scan resolves it, the packet is delivered, and
     //    the new endpoint is learned back onto the fast path.
-    wl = encodeEgress(&a_tx, 2, &legit, &wire);
-    obfuscateHeader(a_tx_key, wire[0..wl]);
+    wl = wire_v1.encodeEgress(&a_tx, 2, &legit, &wire);
+    wire_v1.obfuscateHeader(a_tx_key, wire[0..wl]);
     _ = sys.sendto(udp_roam, &wire, wl, 0, @ptrCast(@constCast(&hub_addr)), @sizeOf(sys.sockaddr.in));
     r.pumpUdpIngress(r.udp_fds[0], 0);
     try std.testing.expect(sys.errno(sys.read(pipe_fds[0], &buf, buf.len)) == .SUCCESS);
@@ -1396,8 +1042,8 @@ test "pump: obfuscated ingress fast path is O(1), roaming pays one scan, junk is
 
     // 3. Post-roam steady state: the next datagram from the roamed endpoint rides
     //    the fast path again (the drain-refilled budget stays full).
-    wl = encodeEgress(&a_tx, 2, &legit, &wire);
-    obfuscateHeader(a_tx_key, wire[0..wl]);
+    wl = wire_v1.encodeEgress(&a_tx, 2, &legit, &wire);
+    wire_v1.obfuscateHeader(a_tx_key, wire[0..wl]);
     _ = sys.sendto(udp_roam, &wire, wl, 0, @ptrCast(@constCast(&hub_addr)), @sizeOf(sys.sockaddr.in));
     r.pumpUdpIngress(r.udp_fds[0], 0);
     try std.testing.expect(sys.errno(sys.read(pipe_fds[0], &buf, buf.len)) == .SUCCESS);
@@ -1407,7 +1053,7 @@ test "pump: obfuscated ingress fast path is O(1), roaming pays one scan, junk is
     //    performs at most OBFS_SCAN_BUDGET full scans (each dropped unknown_peer);
     //    everything past the budget is dropped WITHOUT any keyed trials
     //    (drop_udp_scan_budget) — the amplification is capped per drain.
-    var junk: [HEADER_LEN + crypto.TAG_LEN]u8 = undefined;
+    var junk: [wire_v1.HEADER_LEN + crypto.TAG_LEN]u8 = undefined;
     for (&junk, 0..) |*b, i| b.* = @intCast((i *% 131 +% 7) & 0xff);
     const extra = 3;
     var n: usize = 0;
@@ -1422,8 +1068,8 @@ test "pump: obfuscated ingress fast path is O(1), roaming pays one scan, junk is
 
     // 5. The budget refills next drain: A (still at the roamed endpoint) is not
     //    locked out by the earlier flood — it delivers via the fast path anyway.
-    wl = encodeEgress(&a_tx, 2, &legit, &wire);
-    obfuscateHeader(a_tx_key, wire[0..wl]);
+    wl = wire_v1.encodeEgress(&a_tx, 2, &legit, &wire);
+    wire_v1.obfuscateHeader(a_tx_key, wire[0..wl]);
     _ = sys.sendto(udp_roam, &wire, wl, 0, @ptrCast(@constCast(&hub_addr)), @sizeOf(sys.sockaddr.in));
     r.pumpUdpIngress(r.udp_fds[0], 0);
     try std.testing.expect(sys.errno(sys.read(pipe_fds[0], &buf, buf.len)) == .SUCCESS);
@@ -1467,26 +1113,26 @@ test "pump: relay A -> hub -> B routes by policy target, no-reflect holds" {
     const a_tx_key = crypto.deriveLinkKey(psk, 2, 1);
     var a_tx = crypto.TxSession.init(a_tx_key, TEST_EPOCH);
     const to_b = ipPkt(.{ 10, 0, 0, 2 }, .{ 10, 0, 0, 3 });
-    var wire: [MAX_WIRE]u8 = undefined;
-    const wlen = encodeEgress(&a_tx, 2, &to_b, &wire);
+    var wire: [wire_v1.MAX_WIRE]u8 = undefined;
+    const wlen = wire_v1.encodeEgress(&a_tx, 2, &to_b, &wire);
     _ = sys.sendto(udp_a, &wire, wlen, 0, @ptrCast(@constCast(&hub_addr)), @sizeOf(sys.sockaddr.in));
 
     r.pumpUdpIngress(r.udp_fds[0], 0);
 
     // B receives the relayed packet, decodes with derive(psk, 1, 3).
-    var buf: [MAX_WIRE]u8 = undefined;
+    var buf: [wire_v1.MAX_WIRE]u8 = undefined;
     const rcb = sys.recvfrom(udp_b, &buf, buf.len, 0, null, null);
     try std.testing.expect(sys.errno(rcb) == .SUCCESS);
     const b_rx_key = crypto.deriveLinkKey(psk, 1, 3);
     var b_rx = crypto.RxSession.init(b_rx_key);
-    var out: [MAX_PLAINTEXT]u8 = undefined;
-    const plen = decodeIngress(&b_rx, buf[0..@intCast(rcb)], &out) orelse return error.UnexpectedDrop;
+    var out: [wire_v1.MAX_PLAINTEXT]u8 = undefined;
+    const plen = wire_v1.decodeIngress(&b_rx, buf[0..@intCast(rcb)], &out) orelse return error.UnexpectedDrop;
     try std.testing.expectEqualSlices(u8, &to_b, out[0..plen]);
 
     // No-reflect: A sends a packet destined to itself (target 2). The hub must
     // not bounce it back to A.
     const to_self = ipPkt(.{ 10, 0, 0, 2 }, .{ 10, 0, 0, 2 });
-    const wlen2 = encodeEgress(&a_tx, 2, &to_self, &wire);
+    const wlen2 = wire_v1.encodeEgress(&a_tx, 2, &to_self, &wire);
     _ = sys.sendto(udp_a, &wire, wlen2, 0, @ptrCast(@constCast(&hub_addr)), @sizeOf(sys.sockaddr.in));
     r.pumpUdpIngress(r.udp_fds[0], 0);
     const rca = sys.recvfrom(udp_a, &buf, buf.len, 0, null, null);
@@ -1536,12 +1182,12 @@ test "pump: ingress delivers LOCAL target, drops strangers and inner-source spoo
     var a_tx = crypto.TxSession.init(a_tx_key, TEST_EPOCH);
 
     const legit = ipPkt(.{ 10, 0, 0, 2 }, .{ 10, 0, 0, 1 });
-    var wire: [MAX_WIRE]u8 = undefined;
-    var buf: [MAX_PLAINTEXT]u8 = undefined;
+    var wire: [wire_v1.MAX_WIRE]u8 = undefined;
+    var buf: [wire_v1.MAX_PLAINTEXT]u8 = undefined;
 
     // Unknown `key_id` selector (issue #34): no peer has id 99, so the datagram is
     // dropped before any crypto runs. Sealed with A's real key but mislabelled.
-    const wl_unk = encodeEgress(&a_tx, 99, &legit, &wire);
+    const wl_unk = wire_v1.encodeEgress(&a_tx, 99, &legit, &wire);
     _ = sys.sendto(udp_a, &wire, wl_unk, 0, @ptrCast(@constCast(&hub_addr)), @sizeOf(sys.sockaddr.in));
     r.pumpUdpIngress(r.udp_fds[0], 0);
     try std.testing.expect(sys.errno(sys.read(pipe_fds[0], &buf, buf.len)) == .AGAIN);
@@ -1552,7 +1198,7 @@ test "pump: ingress delivers LOCAL target, drops strangers and inner-source spoo
     // and is dropped — and it MUST NOT move A's learned endpoint.
     const wrong_key: crypto.Key = [_]u8{0x77} ** crypto.KEY_LEN;
     var bad_tx = crypto.TxSession.init(wrong_key, TEST_EPOCH);
-    const wl_bad = encodeEgress(&bad_tx, 2, &legit, &wire);
+    const wl_bad = wire_v1.encodeEgress(&bad_tx, 2, &legit, &wire);
     _ = sys.sendto(udp_c, &wire, wl_bad, 0, @ptrCast(@constCast(&hub_addr)), @sizeOf(sys.sockaddr.in));
     r.pumpUdpIngress(r.udp_fds[0], 0);
     try std.testing.expect(sys.errno(sys.read(pipe_fds[0], &buf, buf.len)) == .AGAIN);
@@ -1564,7 +1210,7 @@ test "pump: ingress delivers LOCAL target, drops strangers and inner-source spoo
     // It authenticates (so the replay window records it) but fails the inner-source
     // check — and an authenticated-but-spoofed packet MUST NOT move the endpoint.
     const spoof = ipPkt(.{ 10, 0, 0, 99 }, .{ 10, 0, 0, 1 });
-    const wl1 = encodeEgress(&a_tx, 2, &spoof, &wire);
+    const wl1 = wire_v1.encodeEgress(&a_tx, 2, &spoof, &wire);
     _ = sys.sendto(udp_c, &wire, wl1, 0, @ptrCast(@constCast(&hub_addr)), @sizeOf(sys.sockaddr.in));
     r.pumpUdpIngress(r.udp_fds[0], 0);
     try std.testing.expect(sys.errno(sys.read(pipe_fds[0], &buf, buf.len)) == .AGAIN);
@@ -1574,7 +1220,7 @@ test "pump: ingress delivers LOCAL target, drops strangers and inner-source spoo
 
     // Legitimate packet from A's configured endpoint -> written to the TUN. The
     // endpoint is unchanged, so no relearn is recorded.
-    const wl2 = encodeEgress(&a_tx, 2, &legit, &wire);
+    const wl2 = wire_v1.encodeEgress(&a_tx, 2, &legit, &wire);
     _ = sys.sendto(udp_a, &wire, wl2, 0, @ptrCast(@constCast(&hub_addr)), @sizeOf(sys.sockaddr.in));
     r.pumpUdpIngress(r.udp_fds[0], 0);
     const rc = sys.read(pipe_fds[0], &buf, buf.len);
@@ -1621,11 +1267,11 @@ test "pump: an authenticated packet from a new endpoint relearns the peer (issue
     const a_tx_key = crypto.deriveLinkKey(psk, 2, 1);
     var a_tx = crypto.TxSession.init(a_tx_key, TEST_EPOCH);
     const legit = ipPkt(.{ 10, 0, 0, 2 }, .{ 10, 0, 0, 1 });
-    var wire: [MAX_WIRE]u8 = undefined;
-    var buf: [MAX_PLAINTEXT]u8 = undefined;
+    var wire: [wire_v1.MAX_WIRE]u8 = undefined;
+    var buf: [wire_v1.MAX_PLAINTEXT]u8 = undefined;
 
     // First authenticated datagram from the new endpoint: delivered AND learned.
-    const wl0 = encodeEgress(&a_tx, 2, &legit, &wire);
+    const wl0 = wire_v1.encodeEgress(&a_tx, 2, &legit, &wire);
     _ = sys.sendto(udp_a, &wire, wl0, 0, @ptrCast(@constCast(&hub_addr)), @sizeOf(sys.sockaddr.in));
     r.pumpUdpIngress(r.udp_fds[0], 0);
     const rc0 = sys.read(pipe_fds[0], &buf, buf.len);
@@ -1636,7 +1282,7 @@ test "pump: an authenticated packet from a new endpoint relearns the peer (issue
     try std.testing.expect(sameEndpoint(reg.findById(2).?.endpoint, a_addr));
 
     // A second datagram from the SAME (now learned) endpoint does not relearn.
-    const wl1 = encodeEgress(&a_tx, 2, &legit, &wire);
+    const wl1 = wire_v1.encodeEgress(&a_tx, 2, &legit, &wire);
     _ = sys.sendto(udp_a, &wire, wl1, 0, @ptrCast(@constCast(&hub_addr)), @sizeOf(sys.sockaddr.in));
     r.pumpUdpIngress(r.udp_fds[0], 0);
     const rc1 = sys.read(pipe_fds[0], &buf, buf.len);
@@ -1682,11 +1328,11 @@ test "pump: a replayed datagram from a new endpoint cannot move the endpoint (is
     const a_tx_key = crypto.deriveLinkKey(psk, 2, 1);
     var a_tx = crypto.TxSession.init(a_tx_key, TEST_EPOCH);
     const legit = ipPkt(.{ 10, 0, 0, 2 }, .{ 10, 0, 0, 1 });
-    var wire: [MAX_WIRE]u8 = undefined;
-    var buf: [MAX_PLAINTEXT]u8 = undefined;
+    var wire: [wire_v1.MAX_WIRE]u8 = undefined;
+    var buf: [wire_v1.MAX_PLAINTEXT]u8 = undefined;
 
     // A genuine datagram from A's real endpoint -> accepted, no endpoint change.
-    const wl = encodeEgress(&a_tx, 2, &legit, &wire);
+    const wl = wire_v1.encodeEgress(&a_tx, 2, &legit, &wire);
     _ = sys.sendto(udp_a, &wire, wl, 0, @ptrCast(@constCast(&hub_addr)), @sizeOf(sys.sockaddr.in));
     r.pumpUdpIngress(r.udp_fds[0], 0);
     try std.testing.expect(sys.errno(sys.read(pipe_fds[0], &buf, buf.len)) == .SUCCESS);
@@ -1774,13 +1420,13 @@ test "pump: relay learns the source's endpoint, leaves the destination's untouch
     const a_tx_key = crypto.deriveLinkKey(psk, 2, 1);
     var a_tx = crypto.TxSession.init(a_tx_key, TEST_EPOCH);
     const to_b = ipPkt(.{ 10, 0, 0, 2 }, .{ 10, 0, 0, 3 });
-    var wire: [MAX_WIRE]u8 = undefined;
-    const wlen = encodeEgress(&a_tx, 2, &to_b, &wire);
+    var wire: [wire_v1.MAX_WIRE]u8 = undefined;
+    const wlen = wire_v1.encodeEgress(&a_tx, 2, &to_b, &wire);
     _ = sys.sendto(udp_a, &wire, wlen, 0, @ptrCast(@constCast(&hub_addr)), @sizeOf(sys.sockaddr.in));
     r.pumpUdpIngress(r.udp_fds[0], 0);
 
     // B still receives the relayed packet at its (unchanged) endpoint.
-    var buf: [MAX_WIRE]u8 = undefined;
+    var buf: [wire_v1.MAX_WIRE]u8 = undefined;
     const rcb = sys.recvfrom(udp_b, &buf, buf.len, 0, null, null);
     try std.testing.expect(sys.errno(rcb) == .SUCCESS);
 
@@ -1833,12 +1479,12 @@ test "pump: an authenticated non-IPv4 inner packet is dropped before endpoint le
     bad[13] = 0;
     bad[14] = 0;
     bad[15] = 2;
-    var wire: [MAX_WIRE]u8 = undefined;
-    const wl = encodeEgress(&a_tx, 2, &bad, &wire);
+    var wire: [wire_v1.MAX_WIRE]u8 = undefined;
+    const wl = wire_v1.encodeEgress(&a_tx, 2, &bad, &wire);
     _ = sys.sendto(udp_a, &wire, wl, 0, @ptrCast(@constCast(&hub_addr)), @sizeOf(sys.sockaddr.in));
     r.pumpUdpIngress(r.udp_fds[0], 0);
 
-    var buf: [MAX_PLAINTEXT]u8 = undefined;
+    var buf: [wire_v1.MAX_PLAINTEXT]u8 = undefined;
     try std.testing.expect(sys.errno(sys.read(pipe_fds[0], &buf, buf.len)) == .AGAIN);
     try std.testing.expectEqual(@as(u64, 1), ctr.drop_udp_not_ipv4);
     try std.testing.expectEqual(@as(u64, 0), ctr.udp_endpoint_learned);
@@ -1875,16 +1521,16 @@ test "keepalive: a spoke emits a sealed KEEPALIVE datagram to its hub with no ho
 
     // The hub receives exactly a header + tag, KEEPALIVE-flagged, and it
     // authenticates + decodes to a zero-length plaintext (no inner packet).
-    var recv: [MAX_WIRE]u8 = undefined;
+    var recv: [wire_v1.MAX_WIRE]u8 = undefined;
     const rc = sys.read(udp_hub, &recv, recv.len);
     try std.testing.expect(sys.errno(rc) == .SUCCESS);
     const got: usize = @intCast(rc);
-    try std.testing.expectEqual(@as(usize, HEADER_LEN + crypto.TAG_LEN), got);
-    try std.testing.expect(recv[1] & FLAG_KEEPALIVE != 0);
+    try std.testing.expectEqual(@as(usize, wire_v1.HEADER_LEN + crypto.TAG_LEN), got);
+    try std.testing.expect(recv[1] & wire_v1.FLAG_KEEPALIVE != 0);
 
     var hub_rx = crypto.RxSession.init(crypto.deriveLinkKey(psk, 2, 1));
-    var out: [MAX_PLAINTEXT]u8 = undefined;
-    try std.testing.expectEqual(@as(?usize, 0), decodeIngress(&hub_rx, recv[0..got], &out));
+    var out: [wire_v1.MAX_PLAINTEXT]u8 = undefined;
+    try std.testing.expectEqual(@as(?usize, 0), wire_v1.decodeIngress(&hub_rx, recv[0..got], &out));
 }
 
 test "keepalive: hub authenticated keepalive refreshes the endpoint and is not injected into the TUN (issue #96)" {
@@ -1917,11 +1563,11 @@ test "keepalive: hub authenticated keepalive refreshes the endpoint and is not i
     r.counters = &ctr;
 
     var spoke_tx = crypto.TxSession.init(crypto.deriveLinkKey(psk, 2, 1), TEST_EPOCH);
-    var wire: [MAX_WIRE]u8 = undefined;
-    var buf: [MAX_PLAINTEXT]u8 = undefined;
+    var wire: [wire_v1.MAX_WIRE]u8 = undefined;
+    var buf: [wire_v1.MAX_PLAINTEXT]u8 = undefined;
 
     // The idle spoke sends one keepalive from its roamed endpoint.
-    const wl = encodeKeepalive(&spoke_tx, 2, &wire);
+    const wl = wire_v1.encodeKeepalive(&spoke_tx, 2, &wire);
     _ = sys.sendto(udp_spoke, &wire, wl, 0, @ptrCast(@constCast(&hub_addr)), @sizeOf(sys.sockaddr.in));
     r.pumpUdpIngress(r.udp_fds[0], 0);
 
@@ -1938,7 +1584,7 @@ test "keepalive: hub authenticated keepalive refreshes the endpoint and is not i
     // before the keepalive branch, so it moves nothing.
     const bad_psk: crypto.Key = [_]u8{0x66} ** crypto.KEY_LEN;
     var bad_tx = crypto.TxSession.init(crypto.deriveLinkKey(bad_psk, 2, 1), TEST_EPOCH);
-    const wlb = encodeKeepalive(&bad_tx, 2, &wire);
+    const wlb = wire_v1.encodeKeepalive(&bad_tx, 2, &wire);
     _ = sys.sendto(udp_spoke, &wire, wlb, 0, @ptrCast(@constCast(&hub_addr)), @sizeOf(sys.sockaddr.in));
     r.pumpUdpIngress(r.udp_fds[0], 0);
     try std.testing.expect(sys.errno(sys.read(pipe_fds[0], &buf, buf.len)) == .AGAIN);
@@ -1946,30 +1592,4 @@ test "keepalive: hub authenticated keepalive refreshes the endpoint and is not i
     try std.testing.expectEqual(@as(u64, 1), ctr.keepalive_rx);
     try std.testing.expectEqual(@as(u64, 1), ctr.udp_endpoint_learned);
     try std.testing.expect(sameEndpoint(reg.findById(2).?.endpoint, spoke_addr));
-}
-
-fn fuzzIngressDecode(_: void, smith: *std.testing.Smith) anyerror!void {
-    // A fixed receive session: the fuzzer drives the datagram bytes, not the key.
-    // The decode path must never crash, read out of bounds, or report a length
-    // larger than the output buffer for ANY input — well-formed or hostile.
-    const psk: crypto.Key = [_]u8{0xAB} ** crypto.KEY_LEN;
-    var rx = crypto.RxSession.init(crypto.deriveLinkKey(psk, 1, 2));
-
-    var dgram: [MAX_WIRE]u8 = undefined;
-    const n = smith.slice(&dgram);
-    const input = dgram[0..n];
-
-    // parseKeyId is a pure header read: null iff too short, never otherwise.
-    const kid = parseKeyId(input);
-    try std.testing.expectEqual(input.len < HEADER_LEN, kid == null);
-
-    var out: [MAX_PLAINTEXT]u8 = undefined;
-    if (decodeIngress(&rx, input, &out)) |plen| {
-        // A returned length must be a valid slice of the output buffer.
-        try std.testing.expect(plen <= out.len);
-    }
-}
-
-test "fuzz: UDP ingress decode path tolerates arbitrary datagrams (#40)" {
-    try std.testing.fuzz({}, fuzzIngressDecode, .{});
 }

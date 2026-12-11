@@ -98,15 +98,20 @@ zig-out/tools/key-derive --psk <64hex> --from <id> --to <id> [--epoch <ns>]
 > Requires the PSK; treat the output as secret. Local diagnostic only.
 
 ### `config-gen` (issue #63)
-Scaffold a starting `config.json` for a hub or a spoke, with cryptographically
-random, symmetric per-link PSKs already filled in. Emits placeholder endpoints
-that intentionally fail `config-lint` until you replace them, so an unfinished
-config can never be mistaken for a deployable one.
+Provision a hub and named spokes from one [offline inventory](../docs-site/en/src/configuration/management-inventory.md).
+The tool generates and checks the peer assignments and keys, writes private node
+files, and preserves existing assignments on rerun. Keep the provisioning state
+on the operator workstation; never distribute it to a spoke.
 
 ```sh
-zig-out/tools/config-gen --role hub   --local-id 1 --peer-id 2
-zig-out/tools/config-gen --role spoke --local-id 2 --peer-id 1
+zig build tool:config-gen
+zig-out/tools/config-gen --inventory inventory.json --out ./management-mesh
 ```
+
+The legacy `--spokes N` scaffold is still available for an empty directory. It
+uses `REPLACE_*` endpoints and fresh PSKs, cannot overwrite existing node files,
+and still requires editing the endpoints before validation. Prefer `--out`
+rather than printing secret-bearing scaffold configs to stdout.
 
 ### `crypto-bench` (issue #66)
 Micro-benchmark the data-plane crypto primitives (`seal`/`open`,

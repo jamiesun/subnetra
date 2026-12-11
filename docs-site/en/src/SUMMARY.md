@@ -16,6 +16,7 @@
 # Configuration
 
 - [Configuration Reference](configuration/reference.md)
+- [Management Network Inventory](configuration/management-inventory.md)
 - [Roles](configuration/roles.md)
 - [Host Network Plan](configuration/network-plan.md)
 

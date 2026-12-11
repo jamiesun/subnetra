@@ -3,5 +3,9 @@
 .zig-cache
 zig-cache
 zig-out
+zig-out-*
 .DS_Store
 config.json
+**/management-mesh
+**/.provisioning.json
+**/.provisioning.lock

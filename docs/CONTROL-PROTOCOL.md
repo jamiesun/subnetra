@@ -172,10 +172,10 @@ Reply mechanics:
 ## 5. `status --json` schema
 
 `schema_version` is the stability pin. It is **`1`** today and is bumped **only**
-on a breaking change — a removed/renamed key or a changed type. **Adding** a new
-counter is *not* breaking (the `counters` object is reflected from the daemon's
-counter struct, so new fields appear automatically). Pin the version your monitor
-expects and treat an unknown bump as "re-check the schema."
+on a breaking change — a removed/renamed key or a changed type. Additive fields
+such as `endpoint_known` and new counters are not breaking; clients should tolerate
+unknown fields. Pin the version your monitor expects and treat an unknown bump as
+"re-check the schema."
 
 ```jsonc
 {
@@ -189,7 +189,8 @@ expects and treat an unknown bump as "re-check the schema."
     {
       "id": 2,                      // u32 — peer id (matches policy --target)
       "name": "bj-office-gw",      // operator label; "" when unset (JSON-escaped)
-      "endpoint": "203.0.113.7:51822", // last known UDP endpoint "ip:port"
+      "endpoint": "203.0.113.7:51822", // "ip:port", or "" while waiting
+      "endpoint_known": true,       // additive v1 field; absent on older builds
       "allowed_src": "10.66.0.2/32",   // anti-spoof inner-source prefix
       "last_seen_wall_ns": 1700000095000000000, // u64 wall-clock ns; 0 if never seen
       "last_seen_age_seconds": 5,   // u64 seconds, or null if never authenticated
@@ -210,6 +211,9 @@ Key ordering is fixed by the serializer (the order shown above). Notes:
   window is ~90 s — long enough to absorb a few missed keepalives without
   flapping. A never-authenticated peer reports `last_seen_age_seconds: null` and
   `online: false`.
+- A receive-first hub peer reports `endpoint: ""` and `endpoint_known: false`
+  until its return address is learned. A configured seed counts as known, not
+  as proof that the peer is alive or bidirectionally reachable.
 - `counters` carries **every** counter from the human `status` view (successful
   traffic flow plus the per-reason drop taxonomy), so a scrape never misses a
   field. See [observability docs](../docs-site/en/src/operations/observability.md)

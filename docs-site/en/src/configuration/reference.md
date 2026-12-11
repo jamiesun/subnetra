@@ -27,8 +27,8 @@ A minimal example (`config.example.json`):
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `negotiation_version` | integer | `1` | Wire/config version, fixed to `1` in v1. Reserved for future **static** per-link transport-mode selection — never an on-wire handshake. |
-| `local_tun_mtu` | integer | `1452` | Tunnel MTU. Must be in **68–1500**. The default leaves room for the 64-byte wire overhead on a 1500-byte underlay. |
+| `negotiation_version` | integer | `1` | Reserved config field. It does not negotiate a mode, change the wire version or enforce a compatibility check in v1. |
+| `local_tun_mtu` | integer | `1436` | Tunnel MTU. Must be in **68–1500**. The default leaves room for the 64-byte wire overhead on a 1500-byte underlay. |
 | `listen_ports` | array of integer | role-aware (see note) | The UDP ports the daemon binds for the underlay — **listed explicitly** (never a range). The node accepts datagrams on **all** of them and returns each peer's traffic out the socket it was last heard on (NAT-correct), so a single blocked port does not take the node offline. 1–8 ports, each non-zero and distinct. **When omitted, the default is role-aware:** a `hub`/`manual` node binds the full set `[18020, 18023, 18026]` (it is the reachable endpoint, so several ports give single-blocked-port fault tolerance), while a `spoke` binds only `[18020]` — a spoke sits behind NAT and the hub always replies to its source port, so extra listen ports would just sit idle. Override it explicitly with the **same array key** either way (e.g. `[18020]` on a spoke, `[18020, 18023, 18026]` on a hub). The default is deliberately **not** `51820` (WireGuard's well-known port is itself a fingerprint). |
 | `listen_port` | integer | _(unset)_ | Single-port convenience / back-compat: a scalar equivalent to `"listen_ports": [<port>]`. Ignored when `listen_ports` is present. When both are omitted the role-aware default set applies. |
 | `virtual_subnet` | CIDR | `10.0.0.0/24` | The overlay subnet this mesh builds. |
@@ -48,7 +48,7 @@ Each entry of `peers[]`:
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `id` | integer | — | The peer's mesh id (non-zero, `u16`). Used to derive directional link keys and as the on-wire `key_id` selector. |
-| `endpoint` | string | — | The peer's underlay address as `host:port`, e.g. `203.0.113.2:18020` (use one of the peer's `listen_ports`). For a hub on dynamic DNS, see the [deployment guide](../operations/deployment.md). |
+| `endpoint` | string or null | _(unset for a hub peer)_ | Numeric IPv4 `host:port`, e.g. `203.0.113.2:18020`. Required for `spoke` and `manual`; in a `hub` peer entry, omit it or use `null` to [wait for authenticated traffic](roles.md#receive-first-peers). An empty string is invalid. |
 | `allowed_src` | CIDR | `0.0.0.0/0` | The inner-source range this peer is permitted to send. A decrypted packet whose inner IPv4 source falls outside is dropped (`spoof`). **Set this explicitly** — the permissive default disables anti-spoofing. |
 | `psk` | hex string | — | This link's **private** 32-byte pre-shared key (64 hex chars). Required, non-zero, and **unique per link**. Generate with `openssl rand -hex 32`. |
 | `name` | string | `""` | Optional human-readable label. Over-long or non-printable values are rejected. |
@@ -83,8 +83,9 @@ startup:
 
 The fixed per-packet overhead is **64 bytes**: a 20-byte private header + a 16-byte
 AEAD tag + 28 bytes of outer IPv4/UDP. The safe tunnel MTU is therefore
-`path_mtu − 64`. The default `local_tun_mtu = 1452` assumes a 1500-byte underlay.
-On a smaller path (PPPoE, a VPN underlay), lower it — the
+`path_mtu − 64`. The default `local_tun_mtu = 1436` assumes a 1500-byte underlay.
+The example above explicitly requests 1452 (the v1 codec ceiling); that needs a
+path MTU of at least 1516 to avoid fragmentation. On a smaller path, lower it — the
 [host network plan](network-plan.md) computes and **warns** about this for you.
 
 ## Where config meets the rest of the docs

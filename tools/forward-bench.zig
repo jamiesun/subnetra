@@ -16,7 +16,7 @@
 //!     reactor cannot index a peer directly — it trials peers' rx link keys via a
 //!     keyed-Blake2b `tryDeobfuscate` until one recovers a self-consistent
 //!     header. Since issue #174 the live reactor tries the source-endpoint peer
-//!     first (steady-state O(1)) and meters the fallback full sweep with a
+//!     first (one hash after address lookup) and meters the fallback full sweep with a
 //!     per-drain budget; what this tool measures is that fallback's worst case —
 //!     a junk datagram NO peer claims paying the FULL peer-count sweep (i.e. one
 //!     budget slot) before it is silently dropped — against the cleartext key_id
@@ -42,10 +42,11 @@ const config = bt.config;
 const policy = bt.policy;
 const peer = bt.peer;
 const reactor = bt.reactor;
+const wire_v1 = bt.protocol_v1;
 
-const MAX_PLAINTEXT = reactor.MAX_PLAINTEXT;
-const MAX_WIRE = reactor.MAX_WIRE;
-const HEADER_LEN = reactor.HEADER_LEN;
+const MAX_PLAINTEXT = wire_v1.MAX_PLAINTEXT;
+const MAX_WIRE = wire_v1.MAX_WIRE;
+const HEADER_LEN = wire_v1.HEADER_LEN;
 const TAG_LEN = crypto.TAG_LEN;
 
 /// Minimum IPv4 packet the reactor's parsers accept (header only).
@@ -151,20 +152,10 @@ fn buildWideRegistry(reg: *peer.PeerRegistry, psk: crypto.Key, npeers: usize) !v
     }
 }
 
-/// Mirror of the reactor's obfuscation-ON ingress FALLBACK selection (the
-/// budget-metered full sweep inside `selectIngressPeer`, issue #174):
-/// trial-de-obfuscate `wire` against every peer's rx link key, returning the first
-/// whose keyed-Blake2b pad recovers a self-consistent header (de-masking `wire` IN
-/// PLACE on the hit) or null if none claim it. This is the O(peers) keyed-hash
-/// sweep the daemon runs per unknown-source datagram (up to `OBFS_SCAN_BUDGET`
-/// times per drain) when header obfuscation is on.
+/// Exercise one budgeted fallback scan, with no known source-address hint.
 fn selectTrial(reg: *peer.PeerRegistry, wire: []u8) ?*peer.Peer {
-    var i: usize = 0;
-    while (i < reg.len) : (i += 1) {
-        const p = &reg.peers[i];
-        if (reactor.tryDeobfuscate(p.rx.link_key, p.id, wire)) return p;
-    }
-    return null;
+    var scans_left: u32 = 1;
+    return wire_v1.selectMaskedPeer(reg, wire, null, &scans_left) catch null;
 }
 
 /// Fill `buf[0..len]` with a deterministic junk datagram that NO peer in `reg`
@@ -253,7 +244,7 @@ pub fn main(init: std.process.Init) !void {
     // authenticates it. Used for the rx pipeline and the open() floor.
     var s2_to_hub = crypto.TxSession.init(crypto.deriveLinkKey(psk, 2, 1), EPOCH);
     var dgram: [MAX_WIRE]u8 = undefined;
-    const dlen = reactor.encodeEgress(&s2_to_hub, 2, pkt, &dgram);
+    const dlen = wire_v1.encodeEgress(&s2_to_hub, 2, pkt, &dgram);
 
     var out: [MAX_PLAINTEXT]u8 = undefined;
     var wire: [MAX_WIRE]u8 = undefined;
@@ -262,7 +253,7 @@ pub fn main(init: std.process.Init) !void {
     // Self-check (adopts the rx epoch as a side effect): a wrong build can never
     // report a bogus rate. decodeIngress must recover the exact inner packet.
     {
-        const kid = reactor.parseKeyId(dgram[0..dlen]) orelse {
+        const kid = wire_v1.parseKeyId(dgram[0..dlen]) orelse {
             writeErr(io, "forward-bench: self-check parseKeyId FAILED\n");
             return error.SelfCheckFailed;
         };
@@ -270,7 +261,7 @@ pub fn main(init: std.process.Init) !void {
             writeErr(io, "forward-bench: self-check findById FAILED\n");
             return error.SelfCheckFailed;
         };
-        const plen = reactor.decodeIngress(&sp.rx, dgram[0..dlen], &out) orelse {
+        const plen = wire_v1.decodeIngress(&sp.rx, dgram[0..dlen], &out) orelse {
             writeErr(io, "forward-bench: self-check decodeIngress FAILED\n");
             return error.SelfCheckFailed;
         };
@@ -308,7 +299,7 @@ pub fn main(init: std.process.Init) !void {
             const dst = reactor.ipv4Dst(pkt).?;
             const entry = active.load().match(dst).?;
             const dst_peer = hub.findById(entry.target).?;
-            const n = reactor.encodeEgress(&dst_peer.tx, @intCast(hub.local_id), pkt, &wire);
+            const n = wire_v1.encodeEgress(&dst_peer.tx, @intCast(hub.local_id), pkt, &wire);
             std.mem.doNotOptimizeAway(wire[n - 1]);
         }
         break :blk report(io, "tx-forward     ", iters, size, nowNs(io) - t0);
@@ -332,9 +323,8 @@ pub fn main(init: std.process.Init) !void {
             // Re-arm only the anti-replay window so the same datagram re-decodes
             // each iteration; epoch/skey stay cached (steady state, no KDF).
             p2.rx.window = .{};
-            const kid = reactor.parseKeyId(dgram[0..dlen]).?;
-            const sp = hub.findById(kid).?;
-            const plen = reactor.decodeIngress(&sp.rx, dgram[0..dlen], &out).?;
+            const sp = wire_v1.selectClearPeer(hub, dgram[0..dlen]) catch unreachable;
+            const plen = wire_v1.decodeIngress(&sp.rx, dgram[0..dlen], &out).?;
             const isrc = reactor.ipv4Src(out[0..plen]).?;
             std.mem.doNotOptimizeAway(sp.allowed_src.contains(isrc));
             const dst = reactor.ipv4Dst(out[0..plen]).?;
@@ -376,10 +366,10 @@ pub fn main(init: std.process.Init) !void {
     // `clr` is the cleartext-header form the O(1) selector reads, `obf` the mask.
     var last_to_hub = crypto.TxSession.init(last.rx.link_key, EPOCH);
     var clr: [MAX_WIRE]u8 = undefined;
-    const olen = reactor.encodeEgress(&last_to_hub, @intCast(last_id), pkt, &clr);
+    const olen = wire_v1.encodeEgress(&last_to_hub, @intCast(last_id), pkt, &clr);
     var obf: [MAX_WIRE]u8 = undefined;
     @memcpy(obf[0..olen], clr[0..olen]);
-    reactor.obfuscateHeader(last.rx.link_key, obf[0..olen]);
+    wire_v1.obfuscateHeader(last.rx.link_key, obf[0..olen]);
 
     // A deterministic junk datagram no peer's key recovers (worst-case full sweep).
     var junk: [MAX_WIRE]u8 = undefined;
@@ -387,7 +377,7 @@ pub fn main(init: std.process.Init) !void {
 
     // Self-checks (fail closed): a wrong build can never report a bogus rate.
     {
-        const kid = reactor.parseKeyId(clr[0..olen]) orelse {
+        const kid = wire_v1.parseKeyId(clr[0..olen]) orelse {
             writeErr(io, "forward-bench: select self-check parseKeyId FAILED\n");
             return error.SelfCheckFailed;
         };
@@ -417,8 +407,7 @@ pub fn main(init: std.process.Init) !void {
         const t0 = nowNs(io);
         var i: usize = 0;
         while (i < iters) : (i += 1) {
-            const kid = reactor.parseKeyId(clr[0..olen]).?;
-            const sp = wide.findById(kid).?;
+            const sp = wire_v1.selectClearPeer(&wide, clr[0..olen]) catch unreachable;
             std.mem.doNotOptimizeAway(sp.id);
         }
         break :blk report(io, "cleartext select  ", iters, olen, nowNs(io) - t0);
@@ -484,14 +473,14 @@ test "forward-bench fixture: tx encode -> rx decode round-trip recovers inner pa
 
     // Spoke 2 crafts an inbound datagram (key_id 2, link 2->1).
     var s2 = crypto.TxSession.init(crypto.deriveLinkKey(psk, 2, 1), EPOCH);
-    var dg: [reactor.MAX_WIRE]u8 = undefined;
-    const dl = reactor.encodeEgress(&s2, 2, &inner, &dg);
+    var dg: [wire_v1.MAX_WIRE]u8 = undefined;
+    const dl = wire_v1.encodeEgress(&s2, 2, &inner, &dg);
 
-    const kid = reactor.parseKeyId(dg[0..dl]).?;
+    const kid = wire_v1.parseKeyId(dg[0..dl]).?;
     try std.testing.expectEqual(@as(u16, 2), kid);
     const sp = hub.findById(kid).?;
-    var out: [reactor.MAX_PLAINTEXT]u8 = undefined;
-    const pl = reactor.decodeIngress(&sp.rx, dg[0..dl], &out).?;
+    var out: [wire_v1.MAX_PLAINTEXT]u8 = undefined;
+    const pl = wire_v1.decodeIngress(&sp.rx, dg[0..dl], &out).?;
     try std.testing.expect(std.mem.eql(u8, &inner, out[0..pl]));
 
     // Inner source must be inside the peer's allowed prefix; dst routes to peer 3.
@@ -522,16 +511,16 @@ test "forward-bench wide registry: obfuscated datagram trial-selects its sender,
     // Genuine inbound datagram from the last peer (link last->1), then header-masked
     // exactly as that spoke's egress would (obfuscate with its tx == hub rx key).
     var tx = crypto.TxSession.init(last.rx.link_key, EPOCH);
-    var wire: [reactor.MAX_WIRE]u8 = undefined;
-    const wlen = reactor.encodeEgress(&tx, @intCast(last_id), &inner, &wire);
-    reactor.obfuscateHeader(last.rx.link_key, wire[0..wlen]);
+    var wire: [wire_v1.MAX_WIRE]u8 = undefined;
+    const wlen = wire_v1.encodeEgress(&tx, @intCast(last_id), &inner, &wire);
+    wire_v1.obfuscateHeader(last.rx.link_key, wire[0..wlen]);
 
     // The trial sweep recovers the sender and de-masks the header in place.
     const hit = selectTrial(&reg, wire[0..wlen]).?;
     try std.testing.expectEqual(last_id, hit.id);
 
     // A junk datagram no key recovers must miss the entire sweep.
-    var junk: [reactor.MAX_WIRE]u8 = undefined;
+    var junk: [wire_v1.MAX_WIRE]u8 = undefined;
     craftJunkMiss(&junk, wlen, &reg);
     try std.testing.expect(selectTrial(&reg, junk[0..wlen]) == null);
 }
