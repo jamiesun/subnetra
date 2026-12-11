@@ -1,6 +1,6 @@
-//! config-gen — scaffold a consistent hub + spoke config set (issue #63).
+//! config-gen — provision a named management inventory, or scaffold a legacy config set.
 //!
-//! Emits a ready-to-edit hub-and-spoke `config.json` set with freshly generated,
+//! The legacy scaffold emits a ready-to-edit hub-and-spoke `config.json` set with freshly generated,
 //! per-link-unique PSKs already placed IDENTICALLY on both ends (issue #13
 //! symmetry), correct roles, mesh ids, and `/32` source bindings. The only edit
 //! left for the operator is filling in the real endpoint IPs (emitted as obvious
@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const bt = @import("subnetra");
+const provision = @import("provision.zig");
 const build_options = @import("build_options");
 
 const MAX_SPOKES = 32;
@@ -19,16 +20,20 @@ const DOC_BUF = 8192;
 const HexKey = [64]u8;
 
 const USAGE =
-    \\Usage: config-gen [--spokes N] [--subnet CIDR] [--port P] [--mtu M] [--out DIR]
+    \\Usage: config-gen --inventory FILE --out DIR [--rotate NAME]
+    \\       config-gen [--spokes N] [--subnet CIDR] [--port P] [--mtu M] [--out DIR]
     \\
-    \\Generate a hub + N-spoke config set with fresh, per-link-unique PSKs placed
-    \\on both ends. Endpoints are REPLACE_* placeholders for you to fill in.
+    \\Inventory mode renders hub.json and spoke-NAME.json in a private directory.
+    \\The inventory supplies hub (IPv4:port), subnet (private IPv4 CIDR), and
+    \\spokes (list of names). Keep the private provisioning state to preserve
+    \\assignments and keys. --rotate changes only the named existing link's PSK.
     \\
+    \\Legacy scaffold: writes REPLACE_* placeholders and new PSKs on each run.
     \\  --spokes N     number of spokes (default 2, max 32)
     \\  --subnet CIDR  virtual /24 subnet (default 10.0.0.0/24)
     \\  --port P       listen/endpoint port (default 51820)
     \\  --mtu M        tunnel MTU (default 1400)
-    \\  --out DIR      write hub.json + spoke-K.json into DIR (default: stdout)
+    \\  --out DIR      write node files to DIR (legacy without --out prints secrets)
     \\  -h, --help     show this help
     \\  -V, --version  show version
     \\
@@ -138,6 +143,23 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    try checkArguments(args);
+    if (flagValue(args, "--inventory")) |path| {
+        const dir = flagValue(args, "--out") orelse return error.InventoryNeedsOutputDirectory;
+        for ([_][]const u8{ "--spokes", "--subnet", "--port", "--mtu" }) |flag| {
+            if (hasFlag(args, flag)) return error.InventoryAndScaffoldOptionsConflict;
+        }
+        const text = try provision.readInventory(io, init.gpa, path);
+        defer init.gpa.free(text);
+        const count = provision.generate(io, init.gpa, .cwd(), dir, text, flagValue(args, "--rotate")) catch |err| {
+            std.debug.print("config-gen: inventory provisioning failed: {s}\n", .{@errorName(err)});
+            return err;
+        };
+        std.debug.print("config-gen: validated and wrote hub.json + {d} spoke file(s) to {s}\n", .{ count, dir });
+        return;
+    }
+    if (hasFlag(args, "--rotate")) return error.RotationNeedsInventory;
+
     var spokes: usize = 2;
     if (flagValue(args, "--spokes")) |raw| {
         spokes = std.fmt.parseInt(usize, raw, 10) catch {
@@ -206,20 +228,46 @@ fn emitToDir(io: std.Io, dir: []const u8, p: Params, keys: []const HexKey) !void
     var doc: [DOC_BUF]u8 = undefined;
     var path: [512]u8 = undefined;
 
-    const hub_path = try std.fmt.bufPrint(&path, "{s}/hub.json", .{dir});
-    try writeFile(io, hub_path, buildHub(&doc, p, keys, .placeholder));
-
+    const out = try std.Io.Dir.cwd().openDir(io, dir, .{ .follow_symlinks = false });
+    defer out.close(io);
+    // Legacy scaffolding must not overwrite an initialized inventory mesh.
+    if (out.statFile(io, ".provisioning.json", .{ .follow_symlinks = false })) |_| {
+        return error.OutputDirectoryAlreadyProvisioned;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+    try writeScaffold(io, out, "hub.json", buildHub(&doc, p, keys, .placeholder));
     var k: usize = 0;
     while (k < p.spokes) : (k += 1) {
-        const sp = try std.fmt.bufPrint(&path, "{s}/spoke-{d}.json", .{ dir, k + 1 });
-        try writeFile(io, sp, buildSpoke(&doc, k, p, keys, .placeholder));
+        const sp = try std.fmt.bufPrint(&path, "spoke-{d}.json", .{k + 1});
+        try writeScaffold(io, out, sp, buildSpoke(&doc, k, p, keys, .placeholder));
     }
 }
 
-fn writeFile(io: std.Io, path: []const u8, bytes: []const u8) !void {
-    const file = try std.Io.Dir.cwd().createFile(io, path, .{});
-    defer file.close(io);
-    try file.writeStreamingAll(io, bytes);
+fn writeScaffold(io: std.Io, dir: std.Io.Dir, name: []const u8, bytes: []const u8) !void {
+    var out = try dir.createFileAtomic(io, name, .{ .permissions = std.Io.File.Permissions.fromMode(0o600) });
+    defer out.deinit(io);
+    try out.file.writeStreamingAll(io, bytes);
+    try out.file.sync(io);
+    try out.link(io); // old scaffold intentionally never clobbers an existing node file
+}
+
+fn checkArguments(args: std.process.Args) !void {
+    const flags = [_][]const u8{ "--inventory", "--out", "--rotate", "--spokes", "--subnet", "--port", "--mtu" };
+    var seen = [_]bool{false} ** flags.len;
+    var it = args.iterate();
+    _ = it.skip();
+    while (it.next()) |arg| {
+        for (flags, 0..) |flag, i| {
+            if (!std.mem.eql(u8, arg, flag)) continue;
+            if (seen[i]) return error.DuplicateArgument;
+            seen[i] = true;
+            const value = it.next() orelse return error.MissingArgumentValue;
+            if (value.len == 0 or value[0] == '-') return error.MissingArgumentValue;
+            break;
+        } else return error.UnknownArgument;
+    }
 }
 
 fn hasFlag(args: std.process.Args, flag: []const u8) bool {
@@ -290,4 +338,8 @@ test "link PSKs are unique across spokes" {
     testKeys(3, &keys);
     try std.testing.expect(!std.mem.eql(u8, &keys[0], &keys[1]));
     try std.testing.expect(!std.mem.eql(u8, &keys[1], &keys[2]));
+}
+
+test {
+    _ = provision;
 }

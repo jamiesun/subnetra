@@ -29,8 +29,9 @@ For the loaded config the Linux plan emits:
 - `ip link set <tun> mtu <local_tun_mtu> up`
 - `ip addr add <local_tun_ip> dev <tun>` — set the optional `local_tun_ip` config
   field (e.g. `"local_tun_ip": "10.0.0.2/24"`); otherwise a placeholder is shown.
-- `ip route add <subnet> dev <tun>` for each peer's `allowed_src` — a permissive
-  `0.0.0.0/0` is **skipped** so you never blackhole the default route.
+- `ip route add <subnet> dev <tun>` for each peer's `allowed_src`. The plan skips
+  `0.0.0.0/0` and does not repeat the matching Linux connected prefix when
+  assigning an address already installs it.
 - an optional TCP **MSS clamp** hint (nftables / iptables) to avoid PMTU
   blackholes.
 
@@ -40,7 +41,7 @@ The plan computes the safe tunnel MTU from the real wire overhead:
 
 ```text
 header 20  +  AEAD tag 16  +  outer IPv4/UDP 28  =  64 bytes
-max tunnel MTU = path_mtu − 64
+max v1 tunnel MTU = min(path_mtu − 64, 1452)
 ```
 
 If the configured `local_tun_mtu` exceeds that, the plan prints a **warning** —
@@ -86,7 +87,8 @@ details.
 Review the emitted commands, then run them (most require root):
 
 ```bash
-subnetrad --print-network-plan --config config.json | sudo sh   # after reviewing!
+subnetrad --print-network-plan --config config.json > network-plan.sh
+# Review the output, then use the relevant commands after the TUN exists.
 ```
 
 > Prefer to inspect the output first and paste the commands deliberately, rather

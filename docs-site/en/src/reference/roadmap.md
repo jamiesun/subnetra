@@ -15,8 +15,16 @@ handshake-free tunnel with:
 - a single-threaded reactor (Linux `epoll` / macOS `poll(2)`),
 - a normative [wire protocol](wire-protocol.md) pinned by known-answer vectors.
 
-See the [development status table](https://github.com/jamiesun/subnetra#-development-status)
-for module-by-module progress.
+See [Development](../project/development.md) for the module layout and test harness.
+
+## After 0.9.0 — wire-v1 management overlay
+
+The [next-release plan](https://github.com/jamiesun/subnetra/blob/main/docs/next-release-plan.md)
+keeps the existing wire format and separates the v1 codec from socket I/O. The
+[management inventory](../configuration/management-inventory.md) generates linked
+node configs and lets a hub learn preconfigured peers without endpoint seeds.
+See [rolling upgrade](../operations/upgrade.md#rolling-upgrade-from-090) for the
+configuration boundary and rollback. v2 recovery modes remain unapproved.
 
 ## v2 — reserved interface points only
 
@@ -25,7 +33,7 @@ They are **design-only** today — the branches return `error.NotImplemented` an
 code is authorized until the maintainer signs off on the design RFC
 ([`docs/v2-reliability-rfc.md`](https://github.com/jamiesun/subnetra/blob/main/docs/v2-reliability-rfc.md)):
 
-| Mode | Idea | Inner MTU |
+| Mode | Idea | Reserved inner MTU (not a path guarantee) |
 |---|---|---|
 | `kcp_arq` | Arena-based selective-repeat ARQ to absorb small, sporadic leased-line loss (no `ikcp.c` — in-house) | 1428 |
 | `fec_xor` | Forward error correction (naïve 4:1 XOR is known to be inadequate; the real design must do better) | 1428 |

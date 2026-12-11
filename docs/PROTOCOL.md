@@ -5,9 +5,9 @@
 > programming language — that reproduces the behaviour below is a conformant
 > Subnetra endpoint and can join a mesh alongside the reference implementation.
 >
-> The reference implementation (pure Zig) lives in `src/` and is the executable
-> source of truth. The machine-checkable companion to this document is the
-> known-answer-test (KAT) vector set in
+> The reference v1 codec (pure Zig) lives in [`src/protocol_v1.zig`](../src/protocol_v1.zig).
+> It handles the datagram; the reactor handles sockets, return paths and routing.
+> The machine-checkable companion is the known-answer-test (KAT) vector set in
 > [`tests/protocol-vectors.json`](../tests/protocol-vectors.json) — a **sender**
 > suite (`vectors`) that pins key derivation and emitted datagram bytes, a
 > **receiver** suite (`receiver_cases`) that pins the accept/drop decision,
@@ -291,6 +291,7 @@ On a received UDP datagram from source endpoint `S`:
    - `version != 1`;
    - any reserved `flags` bit is set (i.e. `flags & ~KEEPALIVE != 0`; bit 0
      `KEEPALIVE` is permitted, all other bits **MUST** be `0`);
+   - `KEEPALIVE` is set and `len(datagram) != 36` (header and tag only);
    - `epoch == 0`.
 3. **Epoch ordering (forward-only).** Let `cur` be the highest epoch already
    accepted on this link (`0` if none).
@@ -314,7 +315,8 @@ On a received UDP datagram from source endpoint `S`:
    the inner-source check (step 7) and routing (step 9) are skipped and nothing is
    delivered to the TUN. An **unauthenticated** keepalive never reaches this step —
    it was already dropped at step 4 — so the `flags` bit being outside the AEAD
-   grants an attacker no endpoint-move or delivery power they did not already have.
+   grants no authority to treat a nonempty data packet as a keepalive: the fixed
+   keepalive length was validated at step 2.
 7. **Inner source check.** The decrypted IPv4 packet's **source address MUST**
    fall within `P`'s `allowed_src` prefix. Otherwise **drop silently** (defeats
    inner-source spoofing by an authenticated peer).
@@ -322,9 +324,10 @@ On a received UDP datagram from source endpoint `S`:
    (steps 4–6) **and** passed the inner-source check (step 7), so it is genuinely
    `P`. The receiver **MAY** record `S` as `P`'s current endpoint so that replies
    and hub relays follow a roamed/NATed peer without operator intervention. This
-   step **MUST** come strictly after steps 4–7, so a replayed, forged, or
-   inner-source-spoofed datagram can never move an endpoint. Learning is runtime
-   state only — it is never written back to configuration.
+   step **MUST** come strictly after steps 4–7. The local arrival socket, when
+   tracked for NAT-correct egress, is updated under the same rule. Rejected
+   packets do not change either end of the return path. Learning is runtime
+   state only; a hub without a configured seed waits instead of queuing traffic.
 9. **Route.** Look up the inner destination. Deliver to the local node, or (hub
    only) relay to another peer. A hub **MUST NOT** reflect a packet back to its
    source peer.
@@ -412,21 +415,23 @@ byte underlay path the largest safe inner MTU is `1500 - 64 = 1436`; operators
 - Two egress modes are reserved for v2 and are **not** part of the v1 wire
   contract: `kcp_arq` (in-house ARQ, MTU 1428) and `fec_xor` (forward error
   correction). A v1 implementation does not implement them.
-- **Any change that alters the bytes a conformant endpoint emits or the
-  accept/drop decision it makes is a breaking change** and **MUST** bump
+- **Any change that alters the bytes a conformant endpoint emits or its
+  specified accept/drop decisions is a breaking change** and **MUST** bump
   `wire_version`. Mechanically, a sender-byte change moves the `vectors` golden
   and a receiver accept/drop change moves the `receiver_cases` golden; either
   way the conformance sentinel forces a deliberate regeneration
   (`zig build vectors > tests/protocol-vectors.json`) and review.
-- **Wire-compatibility contract.** Two builds interoperate **iff** they derive the
-  same keys and make the same emit/accept/drop decisions for `wire_version = 1`.
+- **Wire-compatibility contract.** Two builds interoperate when they use matching
+  keys and implement the same rules for valid `wire_version = 1` packets.
+  Enforcing the already-defined empty keepalive body rejects a malformed packet,
+  not a different wire format.
   The `version` byte alone is **not** a sufficient compatibility signal: v0.5.0
   changed the HKDF key-derivation label (`btunnel-v1-*` → `subnetra-v1-*`, the
   project rename) **without** bumping `version`, which silently broke interop with
   `≤ v0.4.x` — every cross-version datagram fails AEAD auth (fail-closed). That was
   a one-time rebrand exception. Going forward, **any** change to the bytes a
-  conformant endpoint emits, the keys it derives, or the accept/drop decision it
-  makes MUST bump `wire_version` (the conformance-golden sentinel above forces it)
+  conformant endpoint emits, the keys it derives, or the specified receiver
+  semantics MUST bump `wire_version` (the golden sentinel catches covered drift)
   **and** MUST be recorded in the deployment wire-compatibility matrix. Operators
   planning a cross-version upgrade consult that matrix and runbook
   ([`docs/deployment.md`](deployment.md) §6).

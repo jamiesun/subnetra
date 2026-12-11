@@ -64,7 +64,10 @@ install, no kernel modules, no daemon zoo.
 
 ## 🚀 Quick start
 
-The fastest path is the container image (the hub is typically a public cloud host):
+For a new management network on a build that supports receive-first peers, use
+[one offline inventory](docs-site/en/src/configuration/management-inventory.md) to
+create a hub and named spokes without copying keys between configs. The manual
+quick start below also works on 0.9.0. The hub needs a reachable, approved UDP path:
 
 ```bash
 # 1. Create a config — one hub, one or more spokes.
@@ -173,6 +176,7 @@ taxonomy, and alerting examples.
 - 🎛 [**Control-plane protocol**](docs/CONTROL-PROTOCOL.md) — the local UDS API to manage/monitor a running daemon from any language (no FFI).
 - 🍏 [**macOS spoke runbook**](docs/macos-spoke-acceptance.md) · 🛰 [**RouterOS container guide**](docs/routeros-container.md)
 - 🏗 [**Design & architecture**](docs/subnetra-develop.md) — the PRD and system design.
+- [**Next-release proposal**](docs/next-release-plan.md) — wire-compatible protocol refactor, simpler site provisioning, and release gates for management networks.
 - 📦 [**Releases**](https://github.com/jamiesun/subnetra/releases/latest) · 🐳 [**Container image**](https://github.com/jamiesun/subnetra/pkgs/container/subnetra) · ⚙️ [**Example config**](config.example.json)
 
 ## 🛠 Build from source

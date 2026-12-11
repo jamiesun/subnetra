@@ -18,12 +18,12 @@ const std = @import("std");
 const bt = @import("subnetra");
 const build_options = @import("build_options");
 
-const reactor = bt.reactor;
+const wire_v1 = bt.protocol_v1;
 const crypto = bt.crypto;
 
-const HEADER_LEN = reactor.HEADER_LEN; // 20
-const MAX_WIRE = reactor.MAX_WIRE;
-const MAX_PLAINTEXT = reactor.MAX_PLAINTEXT;
+const HEADER_LEN = wire_v1.HEADER_LEN; // 20
+const MAX_WIRE = wire_v1.MAX_WIRE;
+const MAX_PLAINTEXT = wire_v1.MAX_PLAINTEXT;
 
 const USAGE =
     \\Usage:
@@ -47,14 +47,6 @@ const USAGE =
     \\
 ;
 
-const Header = struct {
-    version: u8,
-    flags: u8,
-    key_id: u16,
-    epoch: u64,
-    seq: u64,
-};
-
 fn writeOut(io: std.Io, bytes: []const u8) void {
     std.Io.File.stdout().writeStreamingAll(io, bytes) catch {};
 }
@@ -63,22 +55,11 @@ fn writeErr(io: std.Io, bytes: []const u8) void {
     std.Io.File.stderr().writeStreamingAll(io, bytes) catch {};
 }
 
-fn parseHeader(datagram: []const u8) !Header {
-    if (datagram.len < HEADER_LEN) return error.TooShort;
-    return .{
-        .version = datagram[0],
-        .flags = datagram[1],
-        .key_id = std.mem.readInt(u16, datagram[2..][0..2], .little),
-        .epoch = std.mem.readInt(u64, datagram[4..][0..8], .little),
-        .seq = std.mem.readInt(u64, datagram[12..][0..8], .little),
-    };
-}
-
 /// Derive the receive session key for `(from -> to)` exactly as the daemon does
 /// (`deriveLinkKey` then `deriveSessionKey`) and authenticate/decrypt the body
 /// into `out`. Returns the recovered plaintext length, or `error.AuthFailed`.
 fn openInner(datagram: []const u8, psk: crypto.Key, from_id: u32, to_id: u32, out: []u8) !usize {
-    const hdr = try parseHeader(datagram);
+    const hdr = try wire_v1.parseHeader(datagram);
     const link_key = crypto.deriveLinkKey(psk, from_id, to_id);
     const skey = crypto.deriveSessionKey(link_key, hdr.epoch);
     const ct = datagram[HEADER_LEN..];
@@ -105,8 +86,8 @@ const Tally = struct {
 /// report when no key matches its `key_id`, otherwise try every key whose sender
 /// id matches and return `decoded` (with `plen`) on the first that authenticates.
 fn classify(datagram: []const u8, keys: []const KeyEntry, out: []u8, plen: *usize) Class {
-    const hdr = parseHeader(datagram) catch return .skipped;
-    if (hdr.version != reactor.WIRE_VERSION) return .skipped;
+    const hdr = wire_v1.parseHeader(datagram) catch return .skipped;
+    if (hdr.version != wire_v1.WIRE_VERSION) return .skipped;
 
     var matched = false;
     for (keys) |k| {
@@ -203,7 +184,7 @@ fn runStream(io: std.Io, args: std.process.Args) !void {
         switch (class) {
             .decoded => {
                 tally.decoded += 1;
-                const hdr = parseHeader(datagram) catch unreachable;
+                const hdr = wire_v1.parseHeader(datagram) catch unreachable;
                 writeOut(io, std.fmt.bufPrint(&b, "[{d}] auth OK   key_id={d} epoch={d} seq={d}\n", .{ index, hdr.key_id, hdr.epoch, hdr.seq }) catch "");
                 printInner(io, out[0..plen]);
             },
@@ -213,7 +194,7 @@ fn runStream(io: std.Io, args: std.process.Args) !void {
             },
             .no_key => {
                 tally.no_key += 1;
-                const hdr = parseHeader(datagram) catch unreachable;
+                const hdr = wire_v1.parseHeader(datagram) catch unreachable;
                 writeOut(io, std.fmt.bufPrint(&b, "[{d}] no key for key_id={d}\n", .{ index, hdr.key_id }) catch "");
             },
             .skipped => {
@@ -310,7 +291,7 @@ pub fn main(init: std.process.Init) !void {
         return error.InvalidArgument;
     };
 
-    const hdr = parseHeader(datagram) catch {
+    const hdr = wire_v1.parseHeader(datagram) catch {
         writeErr(io, "wire-decode: datagram too short to hold a header\n");
         return error.TooShort;
     };
@@ -371,7 +352,7 @@ const TEST_INNER = [_]u8{
 fn buildDatagram(out: []u8) usize {
     const link = crypto.deriveLinkKey(TEST_PSK, TEST_FROM, TEST_TO);
     const skey = crypto.deriveSessionKey(link, TEST_EPOCH);
-    out[0] = reactor.WIRE_VERSION;
+    out[0] = wire_v1.WIRE_VERSION;
     out[1] = 0;
     std.mem.writeInt(u16, out[2..][0..2], @intCast(TEST_FROM), .little);
     std.mem.writeInt(u64, out[4..][0..8], TEST_EPOCH, .little);
@@ -383,8 +364,8 @@ fn buildDatagram(out: []u8) usize {
 test "parseHeader recovers the wire fields" {
     var wire: [MAX_WIRE]u8 = undefined;
     const n = buildDatagram(&wire);
-    const hdr = try parseHeader(wire[0..n]);
-    try std.testing.expectEqual(reactor.WIRE_VERSION, hdr.version);
+    const hdr = try wire_v1.parseHeader(wire[0..n]);
+    try std.testing.expectEqual(wire_v1.WIRE_VERSION, hdr.version);
     try std.testing.expectEqual(@as(u8, 0), hdr.flags);
     try std.testing.expectEqual(@as(u16, @intCast(TEST_FROM)), hdr.key_id);
     try std.testing.expectEqual(TEST_EPOCH, hdr.epoch);
@@ -438,7 +419,7 @@ test "classify selects the key by key_id and reports the bulk outcomes" {
     // A non-v1 datagram is skipped.
     var alien: [MAX_WIRE]u8 = undefined;
     const an = buildDatagram(&alien);
-    alien[0] = reactor.WIRE_VERSION +% 1;
+    alien[0] = wire_v1.WIRE_VERSION +% 1;
     try std.testing.expectEqual(Class.skipped, classify(alien[0..an], &keys, &out, &plen));
 
     // Too-short input is skipped.

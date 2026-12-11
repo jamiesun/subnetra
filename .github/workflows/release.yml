@@ -57,6 +57,9 @@ jobs:
       - name: Load tun module
         run: sudo modprobe tun
 
+      - name: Install management-overlay test tools
+        run: sudo apt-get install -y -qq nftables
+
       # SUBNETRA_RELEASE_GATE=1 makes any SKIP a HARD FAILURE: the release is only
       # certified if the live privileged netns relay e2e actually runs and passes.
       # Evidence is appended to the job summary by the harness.

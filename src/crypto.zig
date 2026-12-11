@@ -88,7 +88,7 @@ pub fn headerMask(link_key: Key, tag: []const u8, out: []u8) void {
 ///
 /// The epoch is also carried on the wire so the receiver derives the matching
 /// session key statelessly (no handshake), and uses it to scope its anti-replay
-/// window per session (see `reactor.decodeIngress`).
+/// window per session (see `protocol_v1.decodeIngress`).
 pub fn deriveSessionKey(link_key: Key, epoch: u64) Key {
     const Blake2b256 = std.crypto.hash.blake2.Blake2b256;
     var msg: [SESSION_LABEL.len + 8]u8 = undefined;
@@ -410,4 +410,3 @@ test "Session epoch: restart with a fresh epoch avoids (key,nonce) reuse" {
     var opened: [plain.len]u8 = undefined;
     try std.testing.expectError(error.AuthenticationFailed, open(s2.skey, seq1, &ct1, &opened));
 }
-

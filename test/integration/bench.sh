@@ -34,12 +34,15 @@
 #   SUBNETRA_BENCH_SECS   blast seconds per pattern        (default 5)
 #   SUBNETRA_BENCH_SIZE   udp payload bytes (inner=+28)    (default 1372 -> 1400 MTU)
 #   SUBNETRA_BENCH_PIN    1 = taskset-pin the hub to its own core when nproc>=2 (default 1)
-#   SUBNETRA_BENCH_BASELINE  baseline file to diff against (default test/integration/bench-baseline.env)
+#   SUBNETRA_BENCH_BASELINE  historical baseline to diff against
+#   SUBNETRA_BENCH_OPTIMIZE  ReleaseFast (default) or ReleaseSmall (shipping)
+#   SUBNETRA_BENCH_SOURCE_DIR  run this same benchmark against another checkout
 set -euo pipefail
 
 SECS="${SUBNETRA_BENCH_SECS:-5}"
 PAYLOAD="${SUBNETRA_BENCH_SIZE:-1372}"
 PIN="${SUBNETRA_BENCH_PIN:-1}"
+OPTIMIZE="${SUBNETRA_BENCH_OPTIMIZE:-ReleaseFast}"
 INNER=$(( PAYLOAD + 28 ))   # +20 IPv4 +8 UDP
 
 log()  { printf '\033[1;34m[ii]\033[0m %s\n' "$*"; }
@@ -47,7 +50,7 @@ ok()   { printf '\033[1;32m[ok]\033[0m %s\n' "$*"; }
 skip() { printf '\033[1;33m[skip]\033[0m %s\n' "$*"; }
 die()  { printf '\033[1;31m[fail]\033[0m %s\n' "$*" >&2; exit 1; }
 
-cd "$(git rev-parse --show-toplevel 2>/dev/null || echo /workspace)"
+cd "${SUBNETRA_BENCH_SOURCE_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || echo /workspace)}"
 BASELINE="${SUBNETRA_BENCH_BASELINE:-test/integration/bench-baseline.env}"
 
 # Per-link private PSKs (issue #13): the hub<->a and hub<->b links must not share a key.
@@ -68,7 +71,7 @@ if [ "$(id -u)" -ne 0 ]; then
   skip "data-plane benchmark: not root (need CAP_NET_ADMIN for netns + tun)"
   exit 0
 fi
-for tool in ip awk; do
+for tool in ip awk ping python3; do
   command -v "$tool" >/dev/null 2>&1 || { skip "data-plane benchmark: '$tool' not available"; exit 0; }
 done
 if [ ! -c /dev/net/tun ]; then
@@ -78,18 +81,17 @@ fi
 
 log "zig: $(zig version 2>/dev/null || echo '??')   secs/pattern=${SECS}  payload=${PAYLOAD}B  inner=${INNER}B"
 
-# --- build ReleaseFast (measurement only) ---------------------------------------
-# iron law #6 unchanged: this is an out-of-tree measurement build into a tempdir;
-# the default `zig build` artifact and the size gate are untouched.
-log "building subnetrad + subnetra + udp-blast (-Doptimize=ReleaseFast) ..."
-zig build -Doptimize=ReleaseFast >/dev/null || die "ReleaseFast build of the daemon failed"
-zig build tool:udp-blast -Doptimize=ReleaseFast >/dev/null || die "ReleaseFast build of udp-blast failed"
-SUBNETRAD="$PWD/zig-out/bin/subnetrad"
-SUBNETRA="$PWD/zig-out/bin/subnetra"
-BLAST="$PWD/zig-out/tools/udp-blast"
-for b in "$SUBNETRAD" "$SUBNETRA" "$BLAST"; do [ -x "$b" ] || die "missing build artifact: $b"; done
-
+# Keep measurement artifacts away from the developer's default prefix.
+case "$OPTIMIZE" in ReleaseFast|ReleaseSmall) ;; *) die "use ReleaseFast or ReleaseSmall";; esac
+TMP=$(mktemp -d)
 trap cleanup EXIT
+log "building subnetrad + subnetra ($OPTIMIZE) and udp-blast (ReleaseFast) ..."
+zig build -Doptimize="$OPTIMIZE" --prefix "$TMP/install" >/dev/null || die "daemon build failed"
+zig build tool:udp-blast -Doptimize=ReleaseFast --prefix "$TMP/install" >/dev/null || die "udp-blast build failed"
+SUBNETRAD="$TMP/install/bin/subnetrad"
+SUBNETRA="$TMP/install/bin/subnetra"
+BLAST="$TMP/install/tools/udp-blast"
+for b in "$SUBNETRAD" "$SUBNETRA" "$BLAST"; do [ -x "$b" ] || die "missing build artifact: $b"; done
 
 # --- optional core pinning so the hub's single-thread ceiling is not muddied -----
 NPROC=$(nproc 2>/dev/null || echo 1)
@@ -104,7 +106,6 @@ fi
 
 # --- namespaces + point-to-point veth underlay (mirrors the integration harness) -
 for ns in "${NS[@]}"; do ip netns del "$ns" >/dev/null 2>&1 || true; done
-TMP=$(mktemp -d)
 mkdir -p "$TMP/hub" "$TMP/a" "$TMP/b"
 for d in hub a b; do cp "$SUBNETRAD" "$TMP/$d/subnetrad"; done
 
@@ -126,19 +127,20 @@ ip netns exec bt_bench_a   ip link set veth_bah up
 ip netns exec bt_bench_b   ip link set veth_bbh up
 for ns in "${NS[@]}"; do ip netns exec "$ns" ip link set lo up; done
 
+# Use the same manual/explicit endpoints on both builds. Explicit listen ports
+# matter: neither 0.9.0 nor the candidate defaults to 51820.
 write_config() { # write_config <dir> <local_id> <peers-json>
   cat > "$1/config.json" <<EOF
-{ "local_id": $2, "peers": $3 }
+{ "local_id": $2, "listen_port": 18020, "peers": $3 }
 EOF
 }
-# Hub knows both spokes; each spoke knows only the hub (per-link PSK, issue #13).
 write_config "$TMP/hub" 1 \
-  "[ {\"id\":2,\"endpoint\":\"10.100.1.2:51820\",\"allowed_src\":\"10.0.0.2/32\",\"psk\":\"$PSK_A\"},
-     {\"id\":3,\"endpoint\":\"10.100.2.2:51820\",\"allowed_src\":\"10.0.0.3/32\",\"psk\":\"$PSK_B\"} ]"
+  "[ {\"id\":2,\"endpoint\":\"10.100.1.2:18020\",\"allowed_src\":\"10.0.0.2/32\",\"psk\":\"$PSK_A\"},
+     {\"id\":3,\"endpoint\":\"10.100.2.2:18020\",\"allowed_src\":\"10.0.0.3/32\",\"psk\":\"$PSK_B\"} ]"
 write_config "$TMP/a" 2 \
-  "[ {\"id\":1,\"endpoint\":\"10.100.1.1:51820\",\"allowed_src\":\"10.0.0.0/24\",\"psk\":\"$PSK_A\"} ]"
+  "[ {\"id\":1,\"endpoint\":\"10.100.1.1:18020\",\"allowed_src\":\"10.0.0.0/24\",\"psk\":\"$PSK_A\"} ]"
 write_config "$TMP/b" 3 \
-  "[ {\"id\":1,\"endpoint\":\"10.100.2.1:51820\",\"allowed_src\":\"10.0.0.0/24\",\"psk\":\"$PSK_B\"} ]"
+  "[ {\"id\":1,\"endpoint\":\"10.100.2.1:18020\",\"allowed_src\":\"10.0.0.0/24\",\"psk\":\"$PSK_B\"} ]"
 
 HUB_SOCK="$TMP/hub.sock"; A_SOCK="$TMP/a.sock"; B_SOCK="$TMP/b.sock"
 start_daemon() { # start_daemon <ns> <dir> <sock> [pin-prefix...]
@@ -172,15 +174,37 @@ subnetra_in() { local ns="$1" sock="$2"; shift 2; ip netns exec "$ns" env SUBNET
 subnetra_in bt_bench_hub "$HUB_SOCK" policy add --src 0.0.0.0/0 --dst 10.0.0.1/32 --action forward --target 0
 subnetra_in bt_bench_hub "$HUB_SOCK" policy add --src 0.0.0.0/0 --dst 10.0.0.2/32 --action forward --target 2
 subnetra_in bt_bench_hub "$HUB_SOCK" policy add --src 0.0.0.0/0 --dst 10.0.0.3/32 --action forward --target 3
-# Spoke-A: everything non-local egresses over its hub link (target 1).
-subnetra_in bt_bench_a   "$A_SOCK" policy add --src 0.0.0.0/0 --dst 10.0.0.1/32 --action forward --target 1
-subnetra_in bt_bench_a   "$A_SOCK" policy add --src 0.0.0.0/0 --dst 10.0.0.3/32 --action forward --target 1
-# Spoke-B accepts relayed traffic addressed to it (10.0.0.3 is local on snr0).
+# Both spokes need LOCAL delivery and a return route through their hub peer.
+subnetra_in bt_bench_a "$A_SOCK" policy add --src 0.0.0.0/0 --dst 10.0.0.2/32 --action forward --target 0
+subnetra_in bt_bench_a "$A_SOCK" policy add --src 0.0.0.0/0 --dst 10.0.0.0/24 --action forward --target 1
+subnetra_in bt_bench_b "$B_SOCK" policy add --src 0.0.0.0/0 --dst 10.0.0.3/32 --action forward --target 0
+subnetra_in bt_bench_b "$B_SOCK" policy add --src 0.0.0.0/0 --dst 10.0.0.0/24 --action forward --target 1
 
-# Prime the path so endpoint learning + first-touch pages settle before measuring.
-ip netns exec bt_bench_a "$BLAST" --dst 10.0.0.1:9 --secs 1 >/dev/null 2>&1 || true
-ip netns exec bt_bench_a "$BLAST" --dst 10.0.0.3:9 --secs 1 >/dev/null 2>&1 || true
-kill -0 "$HUB_PID" 2>/dev/null || die "hub daemon died during warmup:\n$(cat "$TMP/hub/daemon.log")"
+# Bind destination UDP sockets to avoid generating ICMP errors in the benchmark.
+# "Delivered" below means the destination daemon wrote the packet to its TUN,
+# not that a userspace receiver consumed it. Leaving the sockets idle makes the
+# measurement about the forwarding path rather than receiver scheduling.
+for sink in bt_bench_hub bt_bench_b; do
+  ip netns exec "$sink" python3 -c 'import socket,sys; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(("0.0.0.0",9)); print("ready",flush=True); __import__("signal").pause()'  >"$TMP/$sink.sink" &
+  PIDS+=("$!")
+  wait_until 5 grep -q ready "$TMP/$sink.sink" || die "UDP sink failed to bind"
+done
+
+# Read RTT at a common, fixed offer (one 64/1400-byte ICMP request per 10 ms),
+# separately from the saturating UDP run; this is not RTT under saturation.
+rtt95() {
+  LC_ALL=C ip netns exec bt_bench_a ping -i 0.01 -c 25 -W1 -s "$PAYLOAD" "$1" | python3 -c '
+import math, re, sys
+v = sorted(map(float, re.findall(r"time=([0-9.]+) ms", sys.stdin.read())))
+if len(v) != 25: sys.exit("fixed-offer RTT run did not deliver all 25 requests")
+print(v[math.ceil(.95 * len(v)) - 1])'
+}
+RTT_HUB=$(rtt95 10.0.0.1)
+RTT_RELAY=$(rtt95 10.0.0.3)
+# Prime the path so first-touch pages settle before measuring.
+ip netns exec bt_bench_a "$BLAST" --dst 10.0.0.1:9 --secs 1 >/dev/null
+ip netns exec bt_bench_a "$BLAST" --dst 10.0.0.3:9 --secs 1 >/dev/null
+kill -0 "$HUB_PID" 2>/dev/null || die "hub daemon died during warmup"
 
 # --- measurement helpers --------------------------------------------------------
 status_val() { # status_val <line-match> <key>  (hub counters)
@@ -193,11 +217,17 @@ CLK_TCK=$(getconf CLK_TCK 2>/dev/null || echo 100)
 # Results (set by run_pattern).
 P1_PPS=0; P1_GBPS="0.000"; P1_CPU="0.0"
 P2_PPS=0; P2_GBPS="0.000"; P2_CPU="0.0"
+P1_DELIVERED=0; P2_DELIVERED=0; P1_CPU_US=0; P2_CPU_US=0
 
-run_pattern() { # run_pattern <name> <blast-dst> <counter-line> <counter-key>
-  local name="$1" dst="$2" cline="$3" ckey="$4"
-  local c0 c1 j0 j1 dpkt dj wall pps gbps cpu offer
+delivered_val() { # delivered_val <netns> <status socket>
+  subnetra_in "$1" "$2" status 2>/dev/null | awk '/^  tun_tx / { split($2, a, "="); print a[2] }'
+}
+
+run_pattern() { # run_pattern <name> <blast-dst> <counter-line> <counter-key> <dest-ns> <dest-sock>
+  local name="$1" dst="$2" cline="$3" ckey="$4" dest_ns="$5" dest_sock="$6"
+  local c0 c1 rx0 rx1 j0 j1 dpkt drx dj wall pps gbps cpu offer delivered cpu_us
   c0=$(status_val "$cline" "$ckey"); c0=${c0:-0}
+  rx0=$(delivered_val "$dest_ns" "$dest_sock"); rx0=${rx0:-0}
   j0=$(cpu_jiffies "$HUB_PID"); j0=${j0:-0}
   local t0 t1
   t0=$(date +%s.%N)
@@ -205,25 +235,29 @@ run_pattern() { # run_pattern <name> <blast-dst> <counter-line> <counter-key>
   t1=$(date +%s.%N)
   c1=$(status_val "$cline" "$ckey"); c1=${c1:-0}
   j1=$(cpu_jiffies "$HUB_PID"); j1=${j1:-0}
+  rx1=$(delivered_val "$dest_ns" "$dest_sock"); rx1=${rx1:-0}
   kill -0 "$HUB_PID" 2>/dev/null || die "hub daemon died under load ($name):\n$(cat "$TMP/hub/daemon.log")"
 
-  dpkt=$(( c1 - c0 )); dj=$(( j1 - j0 ))
+  dpkt=$(( c1 - c0 )); drx=$(( rx1 - rx0 )); dj=$(( j1 - j0 ))
+  [ "$dpkt" -gt 0 ] && [ "$drx" -gt 0 ] || die "$name did not deliver packets"
   wall=$(awk -v a="$t0" -v b="$t1" 'BEGIN{ d=b-a; print (d>0?d:1) }')
   pps=$(awk -v p="$dpkt" -v w="$wall" 'BEGIN{ printf "%.0f", p / w }')
   gbps=$(awk -v p="$dpkt" -v i="$INNER" -v w="$wall" 'BEGIN{ printf "%.3f", p * i * 8 / w / 1e9 }')
   cpu=$(awk -v j="$dj" -v w="$wall" -v hz="$CLK_TCK" 'BEGIN{ printf "%.1f", (hz>0? j / hz / w * 100 : 0) }')
-  ok "$name: ${pps} pps, ${gbps} Gbps inner @${INNER}B, hub cpu ${cpu}%  [${dpkt} pkts/${wall%.*}s]"
+  delivered=$(awk -v p="$drx" -v w="$wall" 'BEGIN{ printf "%.0f", p/w }')
+  cpu_us=$(awk -v j="$dj" -v p="$drx" -v hz="$CLK_TCK" 'BEGIN{ printf "%.3f", j*1e6/hz/p }')
+  ok "$name: hub ${pps} pps, ${gbps} Gbps inner @${INNER}B; destination ${delivered} pps, hub CPU ${cpu}% (${cpu_us} us/delivered packet)"
   printf '       offered (generator self-report): %s\n' "${offer:-n/a}"
   case "$name" in
-    spoke-hub)       P1_PPS="$pps"; P1_GBPS="$gbps"; P1_CPU="$cpu" ;;
-    spoke-hub-spoke) P2_PPS="$pps"; P2_GBPS="$gbps"; P2_CPU="$cpu" ;;
+    spoke-hub)       P1_PPS="$pps"; P1_GBPS="$gbps"; P1_CPU="$cpu"; P1_DELIVERED="$delivered"; P1_CPU_US="$cpu_us" ;;
+    spoke-hub-spoke) P2_PPS="$pps"; P2_GBPS="$gbps"; P2_CPU="$cpu"; P2_DELIVERED="$delivered"; P2_CPU_US="$cpu_us" ;;
   esac
 }
 
 log "pattern 1/2: spoke -> hub  (hub terminates; udp_rx ceiling) ..."
-run_pattern spoke-hub       10.0.0.1:9 "udp_rx" "packets"
+run_pattern spoke-hub       10.0.0.1:9 "udp_rx" "packets" bt_bench_hub "$HUB_SOCK"
 log "pattern 2/2: spoke -> hub -> spoke  (RELAY; the recvmmsg/sendmmsg target, issue #100) ..."
-run_pattern spoke-hub-spoke 10.0.0.3:9 "relay"  "packets"
+run_pattern spoke-hub-spoke 10.0.0.3:9 "relay"  "packets" bt_bench_b "$B_SOCK"
 
 # --- summary, evidence block, baseline diff -------------------------------------
 git_commit=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
@@ -242,6 +276,14 @@ nproc=${NPROC}
 hub_pinned=$([ "${#PIN_HUB[@]}" -gt 0 ] && echo yes || echo no)
 secs_per_pattern=${SECS}
 inner_bytes=${INNER}
+optimize=${OPTIMIZE}
+spoke_hub_p95_rtt_ms=${RTT_HUB}
+relay_p95_rtt_ms=${RTT_RELAY}
+spoke_hub_delivered_pps=${P1_DELIVERED}
+relay_delivered_pps=${P2_DELIVERED}
+relay_delivered_gbps=$(awk -v p="$P2_DELIVERED" -v i="$INNER" 'BEGIN { printf "%.6f", p*i*8/1e9 }')
+spoke_hub_cpu_us_per_delivery=${P1_CPU_US}
+relay_cpu_us_per_delivery=${P2_CPU_US}
 spoke_hub_pps=${P1_PPS}
 spoke_hub_gbps=${P1_GBPS}
 spoke_hub_hub_cpu_pct=${P1_CPU}

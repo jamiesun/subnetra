@@ -4,8 +4,11 @@ zig-cache/
 zig-out/
 zig-out-*/
 
-# Local runtime config (copy from config.example.json)
+# Local runtime config and generated management-network secrets
 config.json
+management-mesh/
+.provisioning.json
+.provisioning.lock
 
 # OS noise
 .DS_Store

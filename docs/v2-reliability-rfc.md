@@ -8,6 +8,15 @@
 > [`docs/subnetra-develop.md`](subnetra-develop.md); the normative v1 wire
 > contract remains [`docs/PROTOCOL.md`](PROTOCOL.md). Where this RFC and either
 > of those disagree, **they win and this RFC is wrong.**
+>
+> **Wire-design blocker:** the framing sketches below predate the shipped v1
+> `KEEPALIVE` flag. Their `0x01` ARQ assignment and assumption that v1 drops
+> every nonzero `flags` value are withdrawn; do not implement against them.
+> Neither `negotiation_version` nor the reserved 1428 MTU establishes wire
+> compatibility. Before approval, rebase the sketches on `PROTOCOL.md` §§3, 8–9,
+> authenticate any new mode semantics and test both directions of mixed-version
+> rejection. See the [next-release plan](next-release-plan.md) for the work
+> proposed **before** any new wire mode.
 
 ## 1. Purpose and scope
 
@@ -99,7 +108,7 @@ Proposed config surface (additive, defaulting to today's behaviour):
   egress path already selects the peer by policy `target`/`key_id`, so it selects
   that peer's `transport` at the same point. `egress(mode, …)` keeps its shape.
 
-### Wire signalling: the `flags` byte
+### Withdrawn wire-signalling sketch: the `flags` byte (predates `KEEPALIVE`)
 
 `flags` is the *receiver's local decode hint*, set deterministically from the
 **sender's** statically-configured mode — not a negotiation field:

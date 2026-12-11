@@ -3,7 +3,7 @@
 //! Pins the committed golden `tests/protocol-vectors.json` against the live
 //! protocol code. The golden is regenerated *from* the code (`zig build
 //! vectors`), so this test does not just recompute-and-agree-with-itself: it
-//! re-renders the JSON from the current `crypto.zig`/`reactor.zig` and asserts
+//! re-renders the JSON from the current `crypto.zig`/`protocol_v1.zig` and asserts
 //! it is byte-for-byte identical to the committed file.
 //!
 //! Therefore any change to a wire constant, KDF label, byte order, header
@@ -27,7 +27,7 @@ test "golden protocol vectors match the live wire implementation" {
                 "If this change is intentional, regenerate the golden with:\n" ++
                 "    zig build vectors > tests/protocol-vectors.json\n" ++
                 "and, if the wire format changed incompatibly, bump wire_version in\n" ++
-                "docs/PROTOCOL.md and reactor.WIRE_VERSION.\n\n",
+                "docs/PROTOCOL.md and protocol_v1.WIRE_VERSION.\n\n",
             .{},
         );
         return err;

@@ -180,5 +180,8 @@ jobs:
       - name: Load tun module
         run: sudo modprobe tun
 
+      - name: Install management-overlay test tools
+        run: sudo apt-get install -y -qq nftables
+
       - name: Run integration harness
         run: sudo --preserve-env=PATH env "PATH=$PATH" bash test/integration/run.sh

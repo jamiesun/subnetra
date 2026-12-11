@@ -2,13 +2,13 @@
 //!
 //! This module is the executable companion to `docs/PROTOCOL.md`. It emits two
 //! suites, both computed *straight from the live protocol code*
-//! (`crypto.zig` + `reactor.zig`):
+//! (`crypto.zig` + `protocol_v1.zig`):
 //!
 //!   1. `vectors` — the SENDER/encode KAT. For each input tuple it pins the
 //!      `link_key`, `session_key`, and the full on-wire `datagram` bytes.
 //!   2. `receiver_cases` — the RECEIVER KAT. Each case replays a sequence of
 //!      datagrams (some deliberately malformed/tampered/replayed/reordered)
-//!      through `reactor.decodeIngress` against a live receive session and pins
+//!      through `protocol_v1.decodeIngress` against a live receive session and pins
 //!      the accept/drop decision, the recovered plaintext, and the post-step
 //!      session epoch. This is what closes the receiver-side drift blind spot:
 //!      a change to any header-validation, epoch-ordering, authentication, or
@@ -16,7 +16,7 @@
 //!
 //! A third suite pins the OPTIONAL header-obfuscation layer (§3.4):
 //!   3. `obfuscated_vectors` — for each sender vector (referenced by `name`),
-//!      the on-wire bytes after `reactor.obfuscateHeader` XOR-masks the 20-byte
+//!      the on-wire bytes after `protocol_v1.obfuscateHeader` XOR-masks the 20-byte
 //!      header. A conformant implementation that enables obfuscation must
 //!      reproduce these bytes (and recover the cleartext `vectors[name].output`
 //!      by re-applying the same pad). The link key / inputs live in `vectors`.
@@ -33,7 +33,7 @@
 
 const std = @import("std");
 const crypto = @import("crypto.zig");
-const reactor = @import("reactor.zig");
+const protocol_v1 = @import("protocol_v1.zig");
 const peer = @import("peer.zig");
 
 /// Smallest boot epoch the protocol permits (2024-01-01T00:00:00Z in ns). Every
@@ -62,14 +62,13 @@ pub const Vector = struct {
     plaintext_hex: []const u8,
 };
 
-/// 1452-byte plaintext (the raw_direct inner MTU boundary), so a change to
-/// `reactor.MAX_PLAINTEXT` / `mtuFor(.raw_direct)` would move a vector.
+/// Payload at the v1 codec ceiling. A ceiling change moves this vector.
 const MAX_PLAINTEXT_HEX = blk: {
     @setEvalBranchQuota(20000);
-    var buf: [reactor.MAX_PLAINTEXT * 2]u8 = undefined;
+    var buf: [protocol_v1.MAX_PLAINTEXT * 2]u8 = undefined;
     const hexd = "0123456789abcdef";
     var i: usize = 0;
-    while (i < reactor.MAX_PLAINTEXT) : (i += 1) {
+    while (i < protocol_v1.MAX_PLAINTEXT) : (i += 1) {
         const b: u8 = @intCast(i & 0xff);
         buf[i * 2] = hexd[b >> 4];
         buf[i * 2 + 1] = hexd[b & 0x0f];
@@ -177,14 +176,14 @@ fn hexEncode(out: []u8, bytes: []const u8) []u8 {
 fn buildDatagram(link_key: crypto.Key, key_id: u16, epoch: u64, seq: u64, plaintext: []const u8, out: []u8) usize {
     var tx = crypto.TxSession.init(link_key, epoch);
     tx.counter.value = seq;
-    return reactor.encodeEgress(&tx, key_id, plaintext, out);
+    return protocol_v1.encodeEgress(&tx, key_id, plaintext, out);
 }
 
 /// Computed sender outputs for a vector, all as lowercase hex.
 pub const Output = struct {
     link_key: [crypto.KEY_LEN * 2]u8,
     session_key: [crypto.KEY_LEN * 2]u8,
-    datagram: [reactor.MAX_WIRE * 2]u8,
+    datagram: [protocol_v1.MAX_WIRE * 2]u8,
     datagram_len: usize,
 };
 
@@ -194,13 +193,13 @@ pub fn compute(v: Vector) !Output {
     const psk_bytes = try hexDecode(&psk, v.psk_hex);
     if (psk_bytes.len != crypto.KEY_LEN) return error.BadPskLength;
 
-    var plain_buf: [reactor.MAX_PLAINTEXT]u8 = undefined;
+    var plain_buf: [protocol_v1.MAX_PLAINTEXT]u8 = undefined;
     const plaintext = try hexDecode(&plain_buf, v.plaintext_hex);
 
     const link = crypto.deriveLinkKey(psk, v.from_id, v.to_id);
     const session = crypto.deriveSessionKey(link, v.epoch);
 
-    var wire: [reactor.MAX_WIRE]u8 = undefined;
+    var wire: [protocol_v1.MAX_WIRE]u8 = undefined;
     const n = buildDatagram(link, @intCast(v.from_id), v.epoch, v.seq, plaintext, &wire);
 
     var out: Output = .{
@@ -324,18 +323,18 @@ pub const RX_CASES = [_]RxCase{
 
 /// Build a (possibly mutated) datagram for a receiver step. Returns the slice.
 fn buildRxDatagram(link_key: crypto.Key, key_id: u16, step: RxStep, out: []u8) ![]u8 {
-    var plain_buf: [reactor.MAX_PLAINTEXT]u8 = undefined;
+    var plain_buf: [protocol_v1.MAX_PLAINTEXT]u8 = undefined;
     const plaintext = try hexDecode(&plain_buf, step.plaintext_hex);
     var n = buildDatagram(link_key, key_id, step.epoch, step.seq, plaintext, out);
     switch (step.mutation) {
         .none => {},
         .bad_version => out[0] = 2,
         .bad_flags => out[1] = 0b0000_0010,
-        .keepalive_flag => out[1] = reactor.FLAG_KEEPALIVE,
+        .keepalive_flag => out[1] = protocol_v1.FLAG_KEEPALIVE,
         .zero_epoch => @memset(out[4..12], 0),
-        .truncate_header => n = reactor.HEADER_LEN - 1,
+        .truncate_header => n = protocol_v1.HEADER_LEN - 1,
         .flip_tag => out[n - 1] ^= 0xff,
-        .flip_body => out[reactor.HEADER_LEN] ^= 0x01,
+        .flip_body => out[protocol_v1.HEADER_LEN] ^= 0x01,
     }
     return out[0..n];
 }
@@ -345,16 +344,16 @@ fn buildRxDatagram(link_key: crypto.Key, key_id: u16, step: RxStep, out: []u8) !
 /// `epochs[i]` is the session epoch after the step.
 const RxResult = struct {
     accepted: bool,
-    plaintext: [reactor.MAX_PLAINTEXT]u8,
+    plaintext: [protocol_v1.MAX_PLAINTEXT]u8,
     plaintext_len: usize,
     epoch_after: u64,
 };
 
 fn runRxStep(rx: *crypto.RxSession, link_key: crypto.Key, key_id: u16, step: RxStep) !RxResult {
-    var dgram: [reactor.MAX_WIRE]u8 = undefined;
+    var dgram: [protocol_v1.MAX_WIRE]u8 = undefined;
     const wire = try buildRxDatagram(link_key, key_id, step, &dgram);
-    var out: [reactor.MAX_PLAINTEXT]u8 = undefined;
-    const r = reactor.decodeIngress(rx, wire, &out);
+    var out: [protocol_v1.MAX_PLAINTEXT]u8 = undefined;
+    const r = protocol_v1.decodeIngress(rx, wire, &out);
     var res: RxResult = .{ .accepted = r != null, .plaintext = undefined, .plaintext_len = 0, .epoch_after = rx.epoch };
     if (r) |len| {
         @memcpy(res.plaintext[0..len], out[0..len]);
@@ -407,7 +406,7 @@ pub fn writeJson(out: []u8) ![]const u8 {
             "  \"aead\": \"ChaCha20-Poly1305\",\n" ++
             "  \"kdf\": \"Blake2b-256 (keyed)\",\n" ++
             "  \"vectors\": [\n",
-        .{ reactor.WIRE_VERSION, reactor.HEADER_LEN, crypto.TAG_LEN, reactor.MAX_PLAINTEXT },
+        .{ protocol_v1.WIRE_VERSION, protocol_v1.HEADER_LEN, crypto.TAG_LEN, protocol_v1.MAX_PLAINTEXT },
     );
 
     for (VECTORS, 0..) |v, i| {
@@ -463,7 +462,7 @@ pub fn writeJson(out: []u8) ![]const u8 {
         );
 
         for (c.steps, 0..) |step, si| {
-            var dgram: [reactor.MAX_WIRE]u8 = undefined;
+            var dgram: [protocol_v1.MAX_WIRE]u8 = undefined;
             const wire = try buildRxDatagram(link, @intCast(c.from_id), step, &dgram);
             const res = try runRxStep(&rx, link, @intCast(c.from_id), step);
 
@@ -495,7 +494,7 @@ pub fn writeJson(out: []u8) ![]const u8 {
     try w.writeAll("  ],\n  \"obfuscated_vectors\": [\n");
 
     // Suite 3 (§3.4): the same sender vectors, but with the 20-byte header
-    // XOR-masked by `reactor.obfuscateHeader`. Inputs/link keys are NOT repeated
+    // XOR-masked by `protocol_v1.obfuscateHeader`. Inputs/link keys are NOT repeated
     // here — they are pinned in `vectors` under the same `name`; only the masked
     // on-wire bytes are pinned. Re-applying the pad recovers the cleartext
     // datagram, so this suite also documents that masking is a pure envelope.
@@ -504,12 +503,12 @@ pub fn writeJson(out: []u8) ![]const u8 {
         _ = try hexDecode(&psk, v.psk_hex);
         const link = crypto.deriveLinkKey(psk, v.from_id, v.to_id);
 
-        var plain_buf: [reactor.MAX_PLAINTEXT]u8 = undefined;
+        var plain_buf: [protocol_v1.MAX_PLAINTEXT]u8 = undefined;
         const plaintext = try hexDecode(&plain_buf, v.plaintext_hex);
 
-        var wire: [reactor.MAX_WIRE]u8 = undefined;
+        var wire: [protocol_v1.MAX_WIRE]u8 = undefined;
         const n = buildDatagram(link, @intCast(v.from_id), v.epoch, v.seq, plaintext, &wire);
-        reactor.obfuscateHeader(link, wire[0..n]);
+        protocol_v1.obfuscateHeader(link, wire[0..n]);
 
         try w.print(
             "    {{\n" ++
@@ -551,10 +550,10 @@ test "sender datagram decodes back to the input plaintext" {
         const link = crypto.deriveLinkKey(psk, v.from_id, v.to_id);
         const session = crypto.deriveSessionKey(link, v.epoch);
 
-        var dgram: [reactor.MAX_WIRE]u8 = undefined;
+        var dgram: [protocol_v1.MAX_WIRE]u8 = undefined;
         const wire = try hexDecode(&dgram, o.datagram[0..o.datagram_len]);
 
-        try std.testing.expectEqual(reactor.WIRE_VERSION, wire[0]);
+        try std.testing.expectEqual(protocol_v1.WIRE_VERSION, wire[0]);
         try std.testing.expectEqual(@as(u8, 0), wire[1]);
         // Bytes [2..4] carry the sender's mesh id as the little-endian key_id
         // selector (issue #34).
@@ -562,11 +561,11 @@ test "sender datagram decodes back to the input plaintext" {
         try std.testing.expectEqual(v.epoch, std.mem.readInt(u64, wire[4..][0..8], .little));
         try std.testing.expectEqual(v.seq, std.mem.readInt(u64, wire[12..][0..8], .little));
 
-        var plain_expect: [reactor.MAX_PLAINTEXT]u8 = undefined;
+        var plain_expect: [protocol_v1.MAX_PLAINTEXT]u8 = undefined;
         const expect = try hexDecode(&plain_expect, v.plaintext_hex);
 
-        var recovered: [reactor.MAX_PLAINTEXT]u8 = undefined;
-        const plen = try crypto.open(session, v.seq, wire[reactor.HEADER_LEN..], &recovered);
+        var recovered: [protocol_v1.MAX_PLAINTEXT]u8 = undefined;
+        const plen = try crypto.open(session, v.seq, wire[protocol_v1.HEADER_LEN..], &recovered);
         try std.testing.expectEqualSlices(u8, expect, recovered[0..plen]);
     }
 }
@@ -580,32 +579,32 @@ test "obfuscated vector recovers the cleartext sender datagram and decodes" {
         const link = crypto.deriveLinkKey(psk, v.from_id, v.to_id);
 
         // Rebuild the cleartext datagram, then obfuscate it (matching the emitter).
-        var plain_buf: [reactor.MAX_PLAINTEXT]u8 = undefined;
+        var plain_buf: [protocol_v1.MAX_PLAINTEXT]u8 = undefined;
         const plaintext = try hexDecode(&plain_buf, v.plaintext_hex);
-        var wire: [reactor.MAX_WIRE]u8 = undefined;
+        var wire: [protocol_v1.MAX_WIRE]u8 = undefined;
         const n = buildDatagram(link, @intCast(v.from_id), v.epoch, v.seq, plaintext, &wire);
 
-        var cleartext: [reactor.MAX_WIRE]u8 = undefined;
+        var cleartext: [protocol_v1.MAX_WIRE]u8 = undefined;
         @memcpy(cleartext[0..n], wire[0..n]);
-        reactor.obfuscateHeader(link, wire[0..n]);
+        protocol_v1.obfuscateHeader(link, wire[0..n]);
 
         // The 20-byte header is masked; the body (ciphertext + tag) is untouched.
-        try std.testing.expect(!std.mem.eql(u8, cleartext[0..reactor.HEADER_LEN], wire[0..reactor.HEADER_LEN]));
-        try std.testing.expectEqualSlices(u8, cleartext[reactor.HEADER_LEN..n], wire[reactor.HEADER_LEN..n]);
+        try std.testing.expect(!std.mem.eql(u8, cleartext[0..protocol_v1.HEADER_LEN], wire[0..protocol_v1.HEADER_LEN]));
+        try std.testing.expectEqualSlices(u8, cleartext[protocol_v1.HEADER_LEN..n], wire[protocol_v1.HEADER_LEN..n]);
 
         // Re-applying the pad (the receiver's de-mask) recovers the exact cleartext
         // datagram pinned by the sender suite.
-        try std.testing.expect(reactor.tryDeobfuscate(link, v.from_id, wire[0..n]));
+        try std.testing.expect(protocol_v1.tryDeobfuscate(link, v.from_id, wire[0..n]));
         try std.testing.expectEqualSlices(u8, cleartext[0..n], wire[0..n]);
 
-        var dgram: [reactor.MAX_WIRE]u8 = undefined;
+        var dgram: [protocol_v1.MAX_WIRE]u8 = undefined;
         const expect_wire = try hexDecode(&dgram, o.datagram[0..o.datagram_len]);
         try std.testing.expectEqualSlices(u8, expect_wire, wire[0..n]);
 
         // And the recovered datagram authenticates + decodes to the input plaintext.
         var rx = crypto.RxSession.init(link);
-        var out: [reactor.MAX_PLAINTEXT]u8 = undefined;
-        const plen = reactor.decodeIngress(&rx, wire[0..n], &out) orelse return error.UnexpectedDrop;
+        var out: [protocol_v1.MAX_PLAINTEXT]u8 = undefined;
+        const plen = protocol_v1.decodeIngress(&rx, wire[0..n], &out) orelse return error.UnexpectedDrop;
         try std.testing.expectEqualSlices(u8, plaintext, out[0..plen]);
     }
 }

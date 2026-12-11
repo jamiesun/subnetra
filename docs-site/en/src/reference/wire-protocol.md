@@ -92,7 +92,7 @@ handshake**.
 A datagram with `KEEPALIVE = 0x01` set is a one-way spoke→hub NAT keepalive sealed
 over an **empty** inner plaintext, so its total length is `20 + 16 = 36` bytes. It
 rides the same `seq` + epoch + anti-replay machinery, is **never acknowledged**,
-and is **not** a handshake. A receiver predating this bit simply drops keepalives
+and is **not** a handshake. A flagged datagram of any other length is invalid. A receiver predating this bit simply drops keepalives
 (strict `flags == 0` check) with no effect on data delivery.
 
 ## Header obfuscation (optional)

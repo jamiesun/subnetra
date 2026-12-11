@@ -12,7 +12,7 @@ const bt = @import("subnetra");
 const build_options = @import("build_options");
 
 const crypto = bt.crypto;
-const MAX_PLAINTEXT = bt.reactor.MAX_PLAINTEXT;
+const MAX_PLAINTEXT = bt.protocol_v1.MAX_PLAINTEXT;
 const TAG_LEN = crypto.TAG_LEN;
 
 const USAGE =

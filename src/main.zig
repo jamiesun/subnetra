@@ -45,7 +45,7 @@ const USAGE =
     \\  --check               Validate the config + peer registry and exit.
     \\  --print-network-plan  Print the host bring-up commands for this config and exit.
     \\                        Linux: ip(8); macOS: ifconfig(8)/route(8). Print-only.
-    \\  --path-mtu N          Path MTU used by --print-network-plan (default 1420).
+    \\  --path-mtu N          Path MTU used by --print-network-plan (default 1500).
     \\  -h, --help            Show this help and exit.
     \\  -V, --version         Show the version and exit.
     \\
@@ -241,7 +241,18 @@ pub fn main(init: std.process.Init.Minimal) !void {
             std.debug.print("network plan render failed: {s}\n", .{@errorName(err)});
             return err;
         };
-        std.debug.print("{s}", .{plan});
+        var rest = plan;
+        while (rest.len != 0) {
+            const rc = sys.write(std.posix.STDOUT_FILENO, rest.ptr, rest.len);
+            switch (sys.errno(rc)) {
+                .INTR => continue,
+                .SUCCESS => {
+                    if (rc == 0) return error.NetworkPlanWriteFailed;
+                    rest = rest[@intCast(rc)..];
+                },
+                else => return error.NetworkPlanWriteFailed,
+            }
+        }
         return;
     }
 
@@ -423,4 +434,3 @@ test "daemon module wiring" {
     _ = bt.reactor;
     _ = bt.config;
 }
-
