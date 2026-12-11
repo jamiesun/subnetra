@@ -13,12 +13,15 @@
 //!
 //!   ingress-select (obfuscation de-mux, `selectIngressPeer`):
 //!     with header obfuscation ON (the default) the wire key_id is masked, so the
-//!     reactor cannot index a peer directly — it trials every configured peer's
-//!     rx link key via a keyed-Blake2b `tryDeobfuscate` until one recovers a
-//!     self-consistent header. A junk datagram NO peer claims pays the FULL
-//!     peer-count sweep before it is silently dropped; measured against the
-//!     cleartext key_id selector (obfuscation off) to expose the per-peer de-mux
-//!     cost that scales with the configured peer count.
+//!     reactor cannot index a peer directly — it trials peers' rx link keys via a
+//!     keyed-Blake2b `tryDeobfuscate` until one recovers a self-consistent
+//!     header. Since issue #174 the live reactor tries the source-endpoint peer
+//!     first (one hash after address lookup) and meters the fallback full sweep with a
+//!     per-drain budget; what this tool measures is that fallback's worst case —
+//!     a junk datagram NO peer claims paying the FULL peer-count sweep (i.e. one
+//!     budget slot) before it is silently dropped — against the cleartext key_id
+//!     selector (obfuscation off) to expose the per-peer de-mux cost that scales
+//!     with the configured peer count.
 //!
 //! The tx/rx pipeline numbers are also printed against the raw AEAD floor measured
 //! in the same run (seal for tx, open for rx) so the "forwarding tax" — the parse +
@@ -149,9 +152,10 @@ fn buildWideRegistry(reg: *peer.PeerRegistry, psk: crypto.Key, npeers: usize) !v
     }
 }
 
-/// Use the same masked-header selector as the live data plane.
+/// Exercise one budgeted fallback scan, with no known source-address hint.
 fn selectTrial(reg: *peer.PeerRegistry, wire: []u8) ?*peer.Peer {
-    return wire_v1.selectIngressPeer(reg, true, wire) catch null;
+    var scans_left: u32 = 1;
+    return wire_v1.selectMaskedPeer(reg, wire, null, &scans_left) catch null;
 }
 
 /// Fill `buf[0..len]` with a deterministic junk datagram that NO peer in `reg`
@@ -319,7 +323,7 @@ pub fn main(init: std.process.Init) !void {
             // Re-arm only the anti-replay window so the same datagram re-decodes
             // each iteration; epoch/skey stay cached (steady state, no KDF).
             p2.rx.window = .{};
-            const sp = wire_v1.selectIngressPeer(hub, false, dgram[0..dlen]) catch unreachable;
+            const sp = wire_v1.selectClearPeer(hub, dgram[0..dlen]) catch unreachable;
             const plen = wire_v1.decodeIngress(&sp.rx, dgram[0..dlen], &out).?;
             const isrc = reactor.ipv4Src(out[0..plen]).?;
             std.mem.doNotOptimizeAway(sp.allowed_src.contains(isrc));
@@ -340,14 +344,15 @@ pub fn main(init: std.process.Init) !void {
 
     // --- ingress peer-selection: the header-obfuscation de-mux sweep ---
     // With obfuscation ON (default) the wire key_id is masked, so the reactor
-    // cannot index a peer directly: `selectIngressPeer` trials every configured
-    // peer's rx link key via a keyed-Blake2b `tryDeobfuscate` until one recovers a
-    // self-consistent header. A genuine datagram hits after up to N trials (the
-    // sender's registry position); a junk datagram NO peer claims pays the FULL
-    // N-peer sweep before it is silently dropped — an O(peers) keyed-hash cost an
-    // off-path sender can force per packet WITHOUT authenticating. Measured here
-    // against the cleartext key_id selector (obfuscation off: a trivial integer
-    // scan of the same registry) to isolate the per-peer de-mux tax.
+    // cannot index a peer directly. Since issue #174 `selectIngressPeer` resolves
+    // steady-state traffic with ONE keyed trial via the source-endpoint fast
+    // path; only an unknown-source datagram falls back to trialing every
+    // configured peer's rx link key, and at most `OBFS_SCAN_BUDGET` such sweeps
+    // run per drain. This bench measures that fallback sweep's worst case: a
+    // junk datagram NO peer claims pays the FULL N-peer keyed-Blake2b sweep (one
+    // budget slot) before it is silently dropped. Measured against the cleartext
+    // key_id selector (obfuscation off: a trivial integer scan of the same
+    // registry) to isolate the per-peer de-mux tax.
     var wide: peer.PeerRegistry = undefined;
     buildWideRegistry(&wide, psk, npeers) catch {
         writeErr(io, "forward-bench: wide-registry construction FAILED — aborting\n");
@@ -402,7 +407,7 @@ pub fn main(init: std.process.Init) !void {
         const t0 = nowNs(io);
         var i: usize = 0;
         while (i < iters) : (i += 1) {
-            const sp = wire_v1.selectIngressPeer(&wide, false, clr[0..olen]) catch unreachable;
+            const sp = wire_v1.selectClearPeer(&wide, clr[0..olen]) catch unreachable;
             std.mem.doNotOptimizeAway(sp.id);
         }
         break :blk report(io, "cleartext select  ", iters, olen, nowNs(io) - t0);

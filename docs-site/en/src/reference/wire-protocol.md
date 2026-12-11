@@ -110,8 +110,9 @@ pad = BLAKE2b-256(key = link_key, "subnetra-v1-obfs" || tag)[0..20]
 derived from the directional `link_key` and the datagram's own cleartext 16-byte
 `tag`; the body is already pseudorandom and is left untouched. XOR is symmetric, so a
 receiver reverses it from the public tag. Because the masked `key_id` can no longer be
-read directly, ingress **trials** each peer's receive link key (recompute the pad,
-check `version` + `key_id`, then de-mask); AEAD authentication remains the real gate.
+read directly, ingress tries the key for the known UDP source first, then uses a
+bounded fallback scan (at most eight full scans per receive drain). A candidate
+must recover its `version` and `key_id`; AEAD authentication remains the real gate.
 It is **not negotiated** — every node MUST set `obfuscate` identically (a mismatch
 fails closed) — and it hides the protocol fingerprint only, **not** packet length or
 timing. An obfuscating spoke additionally randomizes its NAT-keepalive interval within
@@ -140,10 +141,10 @@ On a datagram from source endpoint `S`, in this **normative order**:
 
 1. **Identity selection** by `key_id` (not by endpoint). No matching peer ⇒ drop.
    *(With [header obfuscation](#header-obfuscation-optional) on, the header is masked,
-   so this step instead trials each peer's receive link key to de-mask it; steps 2–9
+   so this step instead tries candidate receive keys as described above; steps 2–9
    are unchanged.)*
 2. **Header validation** — drop if `len < 20`, `version != 1`, a reserved `flags`
-   bit is set, or `epoch == 0`.
+   bit is set, a keepalive is not exactly 36 bytes, or `epoch == 0`.
 3. **Epoch ordering (forward-only).** `epoch < cur` ⇒ drop before any crypto;
    `epoch == cur` ⇒ use the cached key; `epoch > cur` ⇒ derive a *candidate* key but
    do not commit yet.

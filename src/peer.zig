@@ -173,8 +173,8 @@ pub const PeerRegistry = struct {
         return null;
     }
 
-    /// Look up a known UDP endpoint (network byte order). Used for rejecting
-    /// duplicate seeds at registration, never to authenticate inbound traffic.
+    /// Look up a known UDP endpoint (network byte order). Used to reject
+    /// duplicate seeds and as a masked-header key-trial hint, not for auth.
     pub fn findByAddr(self: *PeerRegistry, addr: u32, port: u16) ?*Peer {
         var i: usize = 0;
         while (i < self.len) : (i += 1) {

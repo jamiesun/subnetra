@@ -1,9 +1,8 @@
-# Next release proposal: a management-network overlay
+# Management overlay design and release plan
 
-**Recommendation for the release after 0.9.0:** refactor the protocol implementation,
-keep **wire v1**, and provision a site from one offline inventory. Ship when a NOC
-operator can recover access to a branch router after a WAN change, not when a new
-packet format exists. The wire-v1 implementation is in the working tree; see the
+**v0.10.0:** reorganize the protocol implementation, keep **wire v1**, and provision
+sites from one offline inventory. The acceptance target is management access after a
+WAN change, not a new packet format. See the
 [operator guide](../docs-site/en/src/configuration/management-inventory.md) and
 [validation record](management-overlay-validation.md). The real-site canary remains
 a deployment gate. No v2 wire mode, automatic failover, or new default route is enabled.

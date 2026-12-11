@@ -43,6 +43,11 @@ const uds = @import("uds.zig");
 const stats = @import("stats.zig");
 const config = @import("config.zig");
 
+/// Limit full-registry masked-header scans per UDP drain (#174). Steady-state
+/// traffic needs only an address lookup and a single keyed trial; unrecognized
+/// return paths, including receive-first peers, use the budgeted fallback.
+pub const OBFS_SCAN_BUDGET: u32 = 8;
+
 /// Egress flow-control mode. New modes add a branch here and in `egress`.
 pub const EgressMode = enum {
     raw_direct, // v1: skip retransmission, MTU 1452
@@ -163,6 +168,16 @@ pub const Reactor = struct {
     /// defaults ON (stealth by default). This mechanism field is inert until
     /// wired, so a node with it off emits/accepts byte-identical v1 datagrams.
     obfuscate: bool = false,
+    /// Remaining full-registry trial scans this UDP drain (issue #174). With
+    /// obfuscation on, an inbound datagram whose SOURCE endpoint matches no
+    /// peer's current endpoint must trial every configured peer's rx link key
+    /// (one keyed-Blake2b each) before it can be dropped — an off-path attacker
+    /// spoofing arbitrary sources can amplify one cheap junk datagram into
+    /// O(MAX_PEERS) keyed hashes on this single-threaded reactor. This budget
+    /// caps how many such full scans one `pumpUdpIngress` drain will perform;
+    /// it refills at the top of every drain (see `OBFS_SCAN_BUDGET`), so the
+    /// steady state is unaffected and only a flood hits the ceiling.
+    obfs_scan_budget: u32 = OBFS_SCAN_BUDGET,
     rx: [BUF_LEN]u8 = undefined,
     tx: [BUF_LEN]u8 = undefined,
     /// Batched UDP datagram I/O (issue #100). Inbound datagrams are drained in
@@ -382,6 +397,11 @@ pub const Reactor = struct {
     /// `UdpBatch.N` datagrams, which are authenticated and routed individually;
     /// egress is coalesced into `sendmmsg` batches.
     pub fn pumpUdpIngress(self: *Reactor, fd: sys.fd_t, fd_index: usize) void {
+        // Refill the obfuscation full-scan budget (issue #174): each drain may
+        // spend at most OBFS_SCAN_BUDGET full-registry key trials on datagrams
+        // whose source endpoint matches no peer, capping the unauthenticated CPU
+        // an off-path spoofed-source flood can extract from this single thread.
+        self.obfs_scan_budget = OBFS_SCAN_BUDGET;
         while (true) {
             const got = self.udp.recv(fd);
             if (got == 0) break; // EAGAIN / drained -> done this tick
@@ -402,12 +422,16 @@ pub const Reactor = struct {
     /// drain in `pumpUdpIngress` so the per-packet security path is identical
     /// whether a batch holds one datagram or `UdpBatch.N` of them.
     fn processIngress(self: *Reactor, dgram: []u8, src: sys.sockaddr.in, fd_index: usize) void {
-        // The header selects a candidate key, not a source address. Only
-        // successful decoding authenticates the peer and checks for replay.
-        const src_peer = wire_v1.selectIngressPeer(self.registry, self.obfuscate, dgram) catch |err| {
+        // A known UDP source is only a candidate-key hint, never authority.
+        const selected = if (self.obfuscate)
+            wire_v1.selectMaskedPeer(self.registry, dgram, src, &self.obfs_scan_budget)
+        else
+            wire_v1.selectClearPeer(self.registry, dgram);
+        const src_peer = selected catch |err| {
             switch (err) {
                 error.TooShort => self.cInc("drop_udp_auth_or_invalid"),
                 error.UnknownPeer => self.cInc("drop_udp_unknown_peer"),
+                error.ScanBudgetExhausted => self.cInc("drop_udp_scan_budget"),
             }
             return;
         };
@@ -949,6 +973,107 @@ test "pump: obfuscated ingress trial-selects the sender, de-masks, and delivers 
     r.pumpUdpIngress(r.udp_fds[0], 0);
     try std.testing.expect(sys.errno(sys.read(pipe_fds[0], &buf, buf.len)) == .AGAIN);
     try std.testing.expectEqual(@as(u64, 1), ctr.drop_udp_auth_or_invalid);
+}
+
+test "pump: obfuscated ingress fast path preserves the scan budget and roaming spends it (issue #174)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const psk: crypto.Key = [_]u8{0x35} ** crypto.KEY_LEN;
+
+    const pipe_fds = sys.pipeNonblock() catch return error.SkipZigTest;
+    defer _ = sys.close(pipe_fds[0]);
+    defer _ = sys.close(pipe_fds[1]);
+
+    const udp_hub = try makeUdpLoopback(); // reactor's udp_fd (local id 1)
+    defer _ = sys.close(udp_hub);
+    const udp_a = try makeUdpLoopback(); // spoke A (id 2), at its REGISTERED endpoint
+    defer _ = sys.close(udp_a);
+    const udp_roam = try makeUdpLoopback(); // spoke A again, from an UNKNOWN endpoint (roamed)
+    defer _ = sys.close(udp_roam);
+    const udp_junk = try makeUdpLoopback(); // off-path junk source (never registered)
+    defer _ = sys.close(udp_junk);
+
+    const hub_addr = try addrOf(udp_hub);
+
+    var reg = peer.PeerRegistry.init(1);
+    _ = try reg.add(psk, 2, try addrOf(udp_a), try policy.parseCidr("10.0.0.2/32"), TEST_EPOCH);
+    _ = try reg.add(psk, 3, fakeAddr(40003), try policy.parseCidr("10.0.0.3/32"), TEST_EPOCH);
+
+    const entries = [_]policy.PolicyEntry{.{
+        .src = try policy.parseCidr("0.0.0.0/0"),
+        .dst = try policy.parseCidr("10.0.0.1/32"),
+        .action = .forward,
+        .target = peer.LOCAL_TARGET,
+    }};
+    var tree = policy.PolicyTree{ .entries = &entries };
+    var active = policy.ActiveTree.init(&tree);
+
+    var r = Reactor.init(pipe_fds[1], udp_hub, null, &active, &reg);
+    var ctr = stats.Counters{};
+    r.counters = &ctr;
+    r.obfuscate = true;
+
+    const a_tx_key = crypto.deriveLinkKey(psk, 2, 1); // spoke A -> hub direction
+    var a_tx = crypto.TxSession.init(a_tx_key, TEST_EPOCH);
+    const legit = ipPkt(.{ 10, 0, 0, 2 }, .{ 10, 0, 0, 1 });
+    var wire: [wire_v1.MAX_WIRE]u8 = undefined;
+    var buf: [wire_v1.MAX_PLAINTEXT]u8 = undefined;
+
+    // 1. Steady state: A sends from its registered endpoint. The source-endpoint
+    //    fast path resolves it with ONE keyed trial — the full-scan budget is
+    //    untouched and the packet is delivered.
+    var wl = wire_v1.encodeEgress(&a_tx, 2, &legit, &wire);
+    wire_v1.obfuscateHeader(a_tx_key, wire[0..wl]);
+    _ = sys.sendto(udp_a, &wire, wl, 0, @ptrCast(@constCast(&hub_addr)), @sizeOf(sys.sockaddr.in));
+    r.pumpUdpIngress(r.udp_fds[0], 0);
+    try std.testing.expect(sys.errno(sys.read(pipe_fds[0], &buf, buf.len)) == .SUCCESS);
+    try std.testing.expectEqual(OBFS_SCAN_BUDGET, r.obfs_scan_budget); // no scan slot spent
+
+    // 2. Roaming: A sends from an endpoint no peer currently owns. The fast path
+    //    misses, ONE budgeted full scan resolves it, the packet is delivered, and
+    //    the new endpoint is learned back onto the fast path.
+    wl = wire_v1.encodeEgress(&a_tx, 2, &legit, &wire);
+    wire_v1.obfuscateHeader(a_tx_key, wire[0..wl]);
+    _ = sys.sendto(udp_roam, &wire, wl, 0, @ptrCast(@constCast(&hub_addr)), @sizeOf(sys.sockaddr.in));
+    r.pumpUdpIngress(r.udp_fds[0], 0);
+    try std.testing.expect(sys.errno(sys.read(pipe_fds[0], &buf, buf.len)) == .SUCCESS);
+    try std.testing.expectEqual(OBFS_SCAN_BUDGET - 1, r.obfs_scan_budget); // exactly one scan slot spent
+    try std.testing.expect(sameEndpoint(reg.findById(2).?.endpoint, try addrOf(udp_roam)));
+
+    // 3. Post-roam steady state: the next datagram from the roamed endpoint rides
+    //    the fast path again (the drain-refilled budget stays full).
+    wl = wire_v1.encodeEgress(&a_tx, 2, &legit, &wire);
+    wire_v1.obfuscateHeader(a_tx_key, wire[0..wl]);
+    _ = sys.sendto(udp_roam, &wire, wl, 0, @ptrCast(@constCast(&hub_addr)), @sizeOf(sys.sockaddr.in));
+    r.pumpUdpIngress(r.udp_fds[0], 0);
+    try std.testing.expect(sys.errno(sys.read(pipe_fds[0], &buf, buf.len)) == .SUCCESS);
+    try std.testing.expectEqual(OBFS_SCAN_BUDGET, r.obfs_scan_budget);
+
+    // 4. Off-path flood: unknown-source junk that no peer's key claims. One drain
+    //    performs at most OBFS_SCAN_BUDGET full scans (each dropped unknown_peer);
+    //    everything past the budget is dropped WITHOUT any keyed trials
+    //    (drop_udp_scan_budget) — the amplification is capped per drain.
+    var junk: [wire_v1.HEADER_LEN + crypto.TAG_LEN]u8 = undefined;
+    for (&junk, 0..) |*b, i| b.* = @intCast((i *% 131 +% 7) & 0xff);
+    const extra = 3;
+    var n: usize = 0;
+    while (n < OBFS_SCAN_BUDGET + extra) : (n += 1) {
+        _ = sys.sendto(udp_junk, &junk, junk.len, 0, @ptrCast(@constCast(&hub_addr)), @sizeOf(sys.sockaddr.in));
+    }
+    r.pumpUdpIngress(r.udp_fds[0], 0);
+    try std.testing.expect(sys.errno(sys.read(pipe_fds[0], &buf, buf.len)) == .AGAIN);
+    try std.testing.expectEqual(@as(u64, OBFS_SCAN_BUDGET), ctr.drop_udp_unknown_peer);
+    try std.testing.expectEqual(@as(u64, extra), ctr.drop_udp_scan_budget);
+    try std.testing.expectEqual(@as(u32, 0), r.obfs_scan_budget);
+
+    // 5. The budget refills next drain: A (still at the roamed endpoint) is not
+    //    locked out by the earlier flood — it delivers via the fast path anyway.
+    wl = wire_v1.encodeEgress(&a_tx, 2, &legit, &wire);
+    wire_v1.obfuscateHeader(a_tx_key, wire[0..wl]);
+    _ = sys.sendto(udp_roam, &wire, wl, 0, @ptrCast(@constCast(&hub_addr)), @sizeOf(sys.sockaddr.in));
+    r.pumpUdpIngress(r.udp_fds[0], 0);
+    try std.testing.expect(sys.errno(sys.read(pipe_fds[0], &buf, buf.len)) == .SUCCESS);
+    try std.testing.expectEqual(OBFS_SCAN_BUDGET, r.obfs_scan_budget);
 }
 
 test "pump: relay A -> hub -> B routes by policy target, no-reflect holds" {

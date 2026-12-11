@@ -1,8 +1,17 @@
 # Management overlay validation
 
-This is implementation evidence from an isolated Linux lab, not field deployment
-or authorization to publish a release. Baseline: the upstream `v0.9.0` source tag
-(`613df6b`). Candidate: the working-tree implementation against `00386db`.
+This is implementation evidence from an isolated Linux lab, not field deployment.
+Baseline: the upstream `v0.9.0` source tag (`613df6b`). The timings and throughput
+below are from the original management implementation against `00386db`, before
+integrating main's bounded masked-header lookup (#177). The released tree is
+validated separately by the tag's GitHub Actions release gate.
+
+The merged v0.10.0 candidate also passed 150 Linux tests and all 20 privileged
+release-gate checks without skips. The management scenario exercised owner versus
+non-owner provisioning, rejected inventory changes without modifying keys, and
+verified both upgrade orders and rollback against the v0.9.0 binary. The wire
+vectors remained unchanged. In this isolated run the fault recovery p95 for NAT
+remap, link restoration, and spoke restart was 8, 12, and 10 ms respectively.
 
 ## Compatibility and operation
 

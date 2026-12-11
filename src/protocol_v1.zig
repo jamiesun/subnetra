@@ -4,6 +4,7 @@
 const std = @import("std");
 const crypto = @import("crypto.zig");
 const peer = @import("peer.zig");
+const sys = @import("sys.zig");
 
 /// Private wire header (packed struct, physically aligned): 1B version + 1B
 /// flags + 2B key_id (issue #34, the sender's own mesh id, used by the receiver
@@ -198,19 +199,56 @@ pub fn parseHeader(datagram: []const u8) error{TooShort}!WireHeader {
     };
 }
 
-/// Pick the candidate receive key using the wire selector, never the source
-/// socket address. The masked-header prefilter unmasks the selected header in
-/// place. Selection by itself does not authenticate or change peer state.
-pub fn selectIngressPeer(registry: *peer.PeerRegistry, obfuscate: bool, datagram: []u8) error{ TooShort, UnknownPeer }!*peer.Peer {
-    if (obfuscate) {
-        if (datagram.len < HEADER_LEN + crypto.TAG_LEN) return error.TooShort;
-        for (registry.peers[0..registry.len]) |*p| {
-            if (tryDeobfuscate(p.rx.link_key, p.id, datagram)) return p;
-        }
-        return error.UnknownPeer;
-    }
+const SelectionError = error{ TooShort, UnknownPeer };
+
+/// Clear header: the untrusted wire id is the candidate-key selector.
+pub fn selectClearPeer(registry: *peer.PeerRegistry, datagram: []const u8) SelectionError!*peer.Peer {
     const key_id = parseKeyId(datagram) orelse return error.TooShort;
     return registry.findById(key_id) orelse error.UnknownPeer;
+}
+
+/// Masked header: trial the candidate from the observed source address first,
+/// then spend at most one slot from the caller's full-scan budget (#174). A
+/// match unmasks the header in place; it does not authenticate or learn a peer.
+/// The source only orders key trials and is optional for an offline caller.
+pub fn selectMaskedPeer(registry: *peer.PeerRegistry, datagram: []u8, source: ?sys.sockaddr.in, scans_left: *u32) (SelectionError || error{ScanBudgetExhausted})!*peer.Peer {
+    if (datagram.len < HEADER_LEN + crypto.TAG_LEN) return error.TooShort;
+    const hint = if (source) |s| registry.findByAddr(s.addr, s.port) else null;
+    if (hint) |p| {
+        if (tryDeobfuscate(p.rx.link_key, p.id, datagram)) return p;
+    }
+    if (scans_left.* == 0) return error.ScanBudgetExhausted;
+    scans_left.* -= 1;
+    for (registry.peers[0..registry.len]) |*p| {
+        if (hint == p) continue;
+        if (tryDeobfuscate(p.rx.link_key, p.id, datagram)) return p;
+    }
+    return error.UnknownPeer;
+}
+
+test "masked selection budgets a pending peer and uses a learned address only as a hint" {
+    const epoch = 1_704_067_200_000_000_000;
+    const endpoint: sys.sockaddr.in = .{ .family = sys.AF.INET, .addr = 1, .port = 2 };
+    var registry = peer.PeerRegistry.init(1);
+    const p = try registry.add([_]u8{0x12} ** crypto.KEY_LEN, 2, null, .{ .network = 0, .prefix = 0 }, epoch);
+    var tx = crypto.TxSession.init(p.rx.link_key, epoch);
+    var wire: [MAX_WIRE]u8 = undefined;
+    const n = encodeKeepalive(&tx, 2, &wire);
+    obfuscateHeader(tx.link_key, wire[0..n]);
+    var masked: [MAX_WIRE]u8 = undefined;
+    @memcpy(masked[0..n], wire[0..n]);
+    var budget: u32 = 0;
+    try std.testing.expectError(error.ScanBudgetExhausted, selectMaskedPeer(&registry, wire[0..n], endpoint, &budget));
+    try std.testing.expectEqualSlices(u8, masked[0..n], wire[0..n]);
+    budget = 1; // a subsequent drain allows the receive-first peer to be found
+    try std.testing.expectEqual(p, try selectMaskedPeer(&registry, wire[0..n], endpoint, &budget));
+    try std.testing.expectEqual(@as(u32, 0), budget);
+    try std.testing.expect(p.endpoint == null);
+    try std.testing.expectEqual(@as(u64, 0), p.rx.epoch);
+
+    p.endpoint = endpoint; // what the reactor would set after authentication
+    try std.testing.expectEqual(p, try selectMaskedPeer(&registry, masked[0..n], endpoint, &budget));
+    try std.testing.expectEqualSlices(u8, wire[0..n], masked[0..n]);
 }
 
 test "WireHeader is 20 bytes" {

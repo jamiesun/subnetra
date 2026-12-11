@@ -44,6 +44,61 @@ cat >"$WORK/inventory.json" <<'JSON'
 JSON
 "$GEN" --inventory "$WORK/inventory.json" --out "$WORK/mesh"
 
+# Make the test program executable by both principals even if the CI checkout
+# is private. Only the program, not any generated file, is copied here.
+install -m 0755 "$GEN" "$WORK/config-gen"
+# A competing non-owner cannot read keys or overwrite the allocations. The
+# owner can still render the same nodes after a failed update.
+python3 - "$WORK/config-gen" "$WORK" <<'PY'
+import json, os, pathlib, stat, subprocess, sys
+
+exe, work = sys.argv[1], pathlib.Path(sys.argv[2])
+mesh = work / 'mesh'
+paths = [mesh / n for n in ('hub.json', 'spoke-noc.json', 'spoke-branch.json', '.provisioning.json')]
+assert stat.S_IMODE(mesh.stat().st_mode) == 0o700
+assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in paths)
+before = [p.read_bytes() for p in paths]
+# Grant traversal only to reach the 0700 output directory, and read access to
+# the non-secret inventory. The generated secret files/dir remain unchanged.
+work.chmod(0o711)
+(work / 'inventory.json').chmod(0o644)
+pid = os.fork()
+if pid == 0:
+    os.setgroups([])
+    os.setgid(65534)
+    os.setuid(65534)
+    try:
+        for path in paths:
+            try:
+                path.read_bytes()
+            except PermissionError:
+                continue
+            os._exit(1)
+        result = subprocess.run([exe, '--inventory', str(work / 'inventory.json'), '--out', str(mesh)], capture_output=True)
+        assert result.returncode != 0 and (b'AccessDenied' in result.stderr or b'PermissionDenied' in result.stderr)
+    except Exception:
+        os._exit(1)
+    os._exit(0)
+_, result = os.waitpid(pid, 0)
+assert os.waitstatus_to_exitcode(result) == 0, 'non-owner provisioning denial failed'
+work.chmod(0o700)
+assert before == [p.read_bytes() for p in paths]
+bad = work / 'duplicate.json'
+inv = json.loads((work / 'inventory.json').read_text())
+inv['spokes'] = ['noc', 'noc']
+bad.write_text(json.dumps(inv))
+result = subprocess.run([exe, '--inventory', str(bad), '--out', str(mesh)], capture_output=True)
+assert result.returncode != 0 and b'DuplicateSpokeName' in result.stderr
+assert before == [p.read_bytes() for p in paths]
+for n in ('noc', 'branch'):  # force a rerender in a changed input order
+    assert (mesh / f'spoke-{n}.json').is_file()
+inv['spokes'] = ['branch', 'noc']
+bad.write_text(json.dumps(inv))
+subprocess.run([exe, '--inventory', str(bad), '--out', str(mesh)], check=True)
+assert before == [p.read_bytes() for p in paths]
+PY
+echo 'management e2e: owner can provision, non-owner denied, rejected input leaves keys and node files intact'
+
 # Two spoke paths reach the same hub listener; branch is actually source-NATed.
 for target in "$HUB" "$A" "$B" "$NAT"; do ip netns add "$target"; ns "$target" ip link set lo up; done
 pair() {
