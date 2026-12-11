@@ -102,11 +102,11 @@ jobs:
           - arch: mipsel
             target: mipsel-linux-musl
             cpu: ""
-            qemu: "qemu-mipsel-static"
+            qemu: "qemu-mipsel"
           - arch: mips
             target: mips-linux-musl
             cpu: ""
-            qemu: "qemu-mips-static"
+            qemu: "qemu-mips"
     steps:
       - uses: actions/checkout@v5
 
@@ -152,10 +152,15 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-user-static
-          ${{ matrix.qemu }} zig-out/bin/subnetra  --version
-          ${{ matrix.qemu }} zig-out/bin/subnetrad --version
-          ${{ matrix.qemu }} zig-out/bin/subnetrad --check --config deploy/hub.json
+          # Newer Ubuntu runners ship the user-mode emulators in qemu-user.
+          # The guest binaries stay static; only the host-side test tool changes.
+          sudo apt-get install -y -qq qemu-user
+          emulator=${{ matrix.qemu }}
+          if ! command -v "$emulator" >/dev/null; then emulator="$emulator-static"; fi
+          command -v "$emulator"
+          "$emulator" zig-out/bin/subnetra  --version
+          "$emulator" zig-out/bin/subnetrad --version
+          "$emulator" zig-out/bin/subnetrad --check --config deploy/hub.json
   integration:
     name: Integration + e2e (static binary, size budget, netns relay)
     runs-on: ubuntu-latest
