@@ -34,12 +34,48 @@ fn cidrContains(c: Cidr, ip: u32) bool {
 /// arena; read-only on the data plane.
 pub const PolicyTree = struct {
     entries: []const PolicyEntry,
+    /// Sorted slots of an immutable, disjoint bootstrap prefix of `entries`.
+    /// The append-only control API preserves slots across both RCU buffers.
+    order: []const u16 = &.{},
+
+    pub fn bootstrap(entries: []const PolicyEntry, scratch: []u16) PolicyTree {
+        const linear = PolicyTree{ .entries = entries };
+        if (entries.len < 16 or entries.len > scratch.len) return linear;
+        const order = scratch[0..entries.len];
+        for (entries, 0..) |e, i| {
+            if (e.dst.network & ~e.dst.mask() != 0) return linear;
+            order[i] = @intCast(i);
+        }
+        std.mem.sort(u16, order, entries, struct {
+            fn less(items: []const PolicyEntry, a: u16, b: u16) bool {
+                return items[a].dst.network < items[b].dst.network;
+            }
+        }.less);
+        for (order[1..], 0..) |slot, i| {
+            if (entries[order[i]].dst.overlaps(entries[slot].dst)) return linear;
+        }
+        return .{ .entries = entries, .order = order };
+    }
 
     /// Longest-prefix match: returns the matched entry, or null if none.
     pub fn match(self: *const PolicyTree, dst_ip: u32) ?PolicyEntry {
         var best: ?PolicyEntry = null;
         var best_prefix: i16 = -1;
-        for (self.entries) |e| {
+        // Only the predecessor can contain the destination in a disjoint set.
+        var lo: usize = 0;
+        var hi = self.order.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (self.entries[self.order[mid]].dst.network <= dst_ip) lo = mid + 1 else hi = mid;
+        }
+        if (lo != 0) {
+            const e = self.entries[self.order[lo - 1]];
+            if (cidrContains(e.dst, dst_ip)) {
+                best = e;
+                best_prefix = e.dst.prefix;
+            }
+        }
+        for (self.entries[self.order.len..]) |e| {
             if (cidrContains(e.dst, dst_ip) and @as(i16, e.dst.prefix) > best_prefix) {
                 best = e;
                 best_prefix = e.dst.prefix;
@@ -48,6 +84,21 @@ pub const PolicyTree = struct {
         return best;
     }
 };
+
+test "indexed bootstrap matches the linear reference across gaps, ties and hot additions" {
+    var rules: [18]PolicyEntry = undefined;
+    const any = try parseCidr("0.0.0.0/0");
+    for (0..16) |i| rules[i] = .{ .src = any, .dst = .{ .network = @intCast((16 - i) * 512), .prefix = 24 }, .action = .forward, .target = @intCast(i + 2) };
+    rules[16] = .{ .src = any, .dst = rules[8].dst, .action = .drop };
+    rules[17] = .{ .src = any, .dst = .{ .network = 4096, .prefix = 25 }, .action = .drop };
+    var scratch: [18]u16 = undefined;
+    var fast = PolicyTree.bootstrap(rules[0..16], &scratch);
+    try std.testing.expectEqual(16, fast.order.len);
+    fast.entries = &rules;
+    const linear = PolicyTree{ .entries = &rules };
+    for (0..9000) |ip| try std.testing.expectEqual(linear.match(@intCast(ip)), fast.match(@intCast(ip)));
+    try std.testing.expectEqual(0, PolicyTree.bootstrap(&rules, &scratch).order.len);
+}
 
 /// RCU holder: the data plane reads the current tree pointer atomically via
 /// `load()`; the control plane replaces it wholesale via `swap()` with a single
@@ -105,7 +156,7 @@ pub fn deriveInitialPolicy(cfg: config.Config, out: []PolicyEntry) DeriveError![
 
     switch (cfg.role) {
         .manual => {},
-        .hub => {
+        .hub, .routed_hub => {
             // Relay each peer's owned prefix to that peer.
             var i: usize = 0;
             while (i < cfg.peer_count) : (i += 1) {
@@ -115,9 +166,15 @@ pub fn deriveInitialPolicy(cfg: config.Config, out: []PolicyEntry) DeriveError![
                     .action = .forward,
                     .target = cfg.peers[i].id,
                 });
+                for (cfg.lans.sources(i)) |net| try push(out, &n, .{
+                    .src = any,
+                    .dst = net,
+                    .action = .forward,
+                    .target = cfg.peers[i].id,
+                });
             }
         },
-        .spoke => {
+        .spoke, .routed_spoke => {
             const hub_id = cfg.peers[0].id;
             // Local delivery rules (emitted FIRST so they win a longest-prefix
             // tie against the hub route).

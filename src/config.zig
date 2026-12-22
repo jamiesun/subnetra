@@ -34,10 +34,12 @@ pub const MAX_PEERS: usize = build_options.max_peers;
 /// peer matching, or policy), it only labels a peer in `subnetra status`.
 pub const MAX_PEER_NAME_LEN: usize = 32;
 
-/// Maximum number of local/remote route CIDRs a simplified (`role`) config can
-/// declare. Fixed so the config stays zero-allocation; the derived policy never
-/// exceeds MAX_PEERS + MAX_ROUTES*2 entries, well under MAX_POLICY_ENTRIES.
+/// Legacy route budget. Routed profiles share a separate pool of LANs.
 pub const MAX_ROUTES: usize = 8;
+pub const MAX_EXPORTS = 128;
+pub const MAX_SITE_EXPORTS = 8;
+pub const MAX_INPUT = 64 * 1024;
+pub const MAX_INITIAL = @as(usize, @max(MAX_PEERS, 2)) + MAX_EXPORTS;
 
 /// Maximum number of UDP ports a single node can listen on simultaneously
 /// (multi-port listening). Fixed so the reactor's per-port socket set stays
@@ -68,9 +70,25 @@ pub const Psk = [32]u8;
 /// preserves the original low-level behavior: the policy tree starts empty and
 /// the operator installs rules at runtime via `subnetra`. `hub`/`spoke` make the
 /// daemon AUTO-DERIVE the initial policy from the peer/route declarations so no
-/// hand-written forwarding rules are needed. The peer registry, key derivation,
-/// and data plane are identical across roles — only the bootstrap policy differs.
-pub const Role = enum { manual, hub, spoke };
+/// hand-written forwarding rules are needed. Routed roles add local prefix
+/// bindings and LAN group checks while keeping the wire format unchanged.
+pub const Role = enum {
+    manual,
+    hub,
+    spoke,
+    routed_hub,
+    routed_spoke,
+
+    pub fn routed(self: Role) bool {
+        return self == .routed_hub or self == .routed_spoke;
+    }
+    pub fn hubRole(self: Role) bool {
+        return self == .hub or self == .routed_hub;
+    }
+    pub fn spokeRole(self: Role) bool {
+        return self == .spoke or self == .routed_spoke;
+    }
+};
 
 /// Default built-in keepalive interval (seconds) for `role=spoke` when the config
 /// omits `keepalive_secs` (issue #96). Chosen well under the common ~30s UDP NAT
@@ -82,8 +100,8 @@ pub const DEFAULT_SPOKE_KEEPALIVE_SECS: u32 = 20;
 /// non-zero only for a spoke, which is the side that sits behind NAT.
 fn defaultKeepaliveSecs(role: Role) u32 {
     return switch (role) {
-        .spoke => DEFAULT_SPOKE_KEEPALIVE_SECS,
-        .manual, .hub => 0,
+        .spoke, .routed_spoke => DEFAULT_SPOKE_KEEPALIVE_SECS,
+        else => 0,
     };
 }
 
@@ -97,12 +115,13 @@ fn defaultKeepaliveSecs(role: Role) u32 {
 /// port; an explicit `listen_ports` always overrides this.
 fn defaultListenPorts(role: Role) []const u16 {
     return switch (role) {
-        .spoke => DEFAULT_LISTEN_PORTS[0..1],
-        .manual, .hub => DEFAULT_LISTEN_PORTS[0..],
+        .spoke, .routed_spoke => DEFAULT_LISTEN_PORTS[0..1],
+        else => DEFAULT_LISTEN_PORTS[0..],
     };
 }
 
 pub const SanityError = error{
+    InvalidRoutedConfig,
     MtuOutOfRange,
     SubnetOverlap,
     InvalidPsk,
@@ -275,7 +294,29 @@ pub fn parseEndpoint(text: []const u8) EndpointError!sys.sockaddr.in {
     };
 }
 
+/// Immutable after parsing. Slot offsets survive Config and registry copies.
+pub const Lans = struct {
+    pool: [MAX_EXPORTS]Cidr = undefined,
+    ends: [MAX_PEERS + 1]u8 = @splat(0),
+    groups: [MAX_PEERS]std.StaticBitSet(MAX_PEERS) = @splat(.empty),
+
+    pub fn sources(self: *const Lans, slot: usize) []const Cidr {
+        return self.pool[self.ends[slot]..self.ends[slot + 1]];
+    }
+    pub fn contains(self: *const Lans, slot: usize, ip: u32) bool {
+        for (self.sources(slot)) |net| if (net.contains(ip)) return true;
+        return false;
+    }
+};
+
+pub fn privatePrefix(net: Cidr) bool {
+    return (net.prefix >= 8 and net.network >> 24 == 10) or
+        (net.prefix >= 12 and net.network >> 20 == 0xac1) or
+        (net.prefix >= 16 and net.network >> 16 == 0xc0a8);
+}
+
 pub const Config = struct {
+    lans: Lans = .{},
     /// Reserved legacy config field. Not used to select a codec, authenticate
     /// a link, or gate old parsers; v1 wire version is independent.
     negotiation_version: u8 = 1,
@@ -312,12 +353,12 @@ pub const Config = struct {
     /// role=spoke: subnets this node delivers LOCALLY (to its own TUN/host). When
     /// empty, `local_tun_ip` (as a /32) is used. Only the first
     /// `local_route_count` are valid.
-    local_routes: [MAX_ROUTES]Cidr = undefined,
+    local_routes: [MAX_SITE_EXPORTS + 1]Cidr = undefined,
     local_route_count: usize = 0,
     /// role=spoke: subnets reachable THROUGH the hub. When empty, the spoke
     /// routes `virtual_subnet` to the hub (the overlay default). Only the first
     /// `remote_route_count` are valid.
-    remote_routes: [MAX_ROUTES]Cidr = undefined,
+    remote_routes: [MAX_EXPORTS + 1]Cidr = undefined,
     remote_route_count: usize = 0,
 
     /// Built-in spoke→hub NAT keepalive interval in seconds (issue #96). `0`
@@ -408,7 +449,7 @@ pub const Config = struct {
         i = 0;
         while (i < self.peer_count) : (i += 1) {
             if (self.peers[i].id > 0xFFFF) return SanityError.PeerIdOutOfRange;
-            if (self.role != .hub and self.peers[i].endpoint == null) return SanityError.InvalidEndpoint;
+            if (!self.role.hubRole() and self.peers[i].endpoint == null) return SanityError.InvalidEndpoint;
         }
         for (host_subnets) |hs| {
             if (self.virtual_subnet.overlaps(hs)) return SanityError.SubnetOverlap;
@@ -417,7 +458,7 @@ pub const Config = struct {
         // Role-specific structural checks (issue #21). `manual` adds none.
         switch (self.role) {
             .manual => {},
-            .hub => {
+            .hub, .routed_hub => {
                 // Each hub peer must own a SPECIFIC, NON-OVERLAPPING source
                 // prefix: it is reused as the relay destination AND the
                 // anti-spoof source binding, so overlap makes both ambiguous.
@@ -439,7 +480,7 @@ pub const Config = struct {
                     }
                 }
             },
-            .spoke => {
+            .spoke, .routed_spoke => {
                 if (self.peer_count != 1) return SanityError.SpokeNeedsOneHub;
                 if (self.local_route_count == 0 and self.local_tun_ip == null) {
                     return SanityError.SpokeMissingLocal;
@@ -452,6 +493,50 @@ pub const Config = struct {
                 }
             },
         }
+        if (self.role.routed()) try self.validateRouted(host_subnets);
+    }
+
+    fn validateRouted(self: *const Config, underlays: []const Cidr) SanityError!void {
+        const invalid = error.InvalidRoutedConfig;
+        const overlay = self.virtual_subnet;
+        if (!privatePrefix(overlay) or overlay.network & ~overlay.mask() != 0) return invalid;
+        const peers = self.peers[0..self.peer_count];
+        const local = self.local_routes[0..self.local_route_count];
+        const remote = self.remote_routes[0..self.remote_route_count];
+        const imported = self.lans.pool[0..self.lans.ends[self.peer_count]];
+        if (self.role == .routed_hub) {
+            if (local.len != 0 or remote.len != 0 or self.local_tun_ip != null) return invalid;
+            for (peers) |p| if (p.allowed_src.prefix != 32 or !overlay.contains(p.allowed_src.network)) return invalid;
+        } else {
+            const ip = self.local_tun_ip orelse return invalid;
+            if (ip.prefix != 32 or !overlay.contains(ip.network) or !std.meta.eql(peers[0].allowed_src, overlay)) return invalid;
+            if (local.len == 0 or !std.meta.eql(local[0], ip) or remote.len != imported.len + 1 or !std.meta.eql(remote[0], overlay)) return invalid;
+            for (remote[1..], imported) |dst, src| if (!std.meta.eql(dst, src)) return invalid;
+            if (imported.len + local.len - 1 > MAX_EXPORTS) return invalid;
+        }
+        const own = if (local.len == 0) local else local[1..];
+        for (peers) |p| if (p.endpoint) |ep| {
+            if (overlay.contains(std.mem.bigToNative(u32, ep.addr))) return error.SubnetOverlap;
+        };
+        for ([_][]const Cidr{ imported, own }) |nets| {
+            for (nets, 0..) |net, idx| {
+                if (!privatePrefix(net) or net.network & ~net.mask() != 0) return invalid;
+                if (net.overlaps(overlay)) return error.SubnetOverlap;
+                for (nets[0..idx]) |prev| if (net.overlaps(prev)) return error.SubnetOverlap;
+                for (underlays) |u| if (net.overlaps(u)) return error.SubnetOverlap;
+                for (peers) |p| if (p.endpoint) |ep| {
+                    if (net.contains(std.mem.bigToNative(u32, ep.addr))) return error.SubnetOverlap;
+                };
+            }
+        }
+        for (own) |net| for (imported) |other| {
+            if (net.overlaps(other)) return error.SubnetOverlap;
+        };
+    }
+
+    fn slot(self: *const Config, id: u32) !usize {
+        for (self.peers[0..self.peer_count], 0..) |p, i| if (p.id == id) return i;
+        return error.UnknownGroupMember;
     }
 
     /// On-wire JSON schema. Defaults mirror `Config` so a partial document is
@@ -461,6 +546,7 @@ pub const Config = struct {
     /// fields are otherwise ignored so forward-compatible keys do not break
     /// parsing.
     const Wire = struct {
+        lan_groups: ?[]const []const u32 = null,
         negotiation_version: u8 = 1,
         psk: []const u8 = "",
         local_tun_mtu: u16 = DEFAULT_TUN_MTU,
@@ -493,6 +579,9 @@ pub const Config = struct {
     /// On-wire schema for a single mesh peer. `psk` is this link's private
     /// pre-shared key, a required 64-char hex string (issue #13).
     const WirePeer = struct {
+        // Reject the ambiguous plural spelling even in legacy files.
+        allowed_srcs: ?[]const []const u8 = null,
+        lan_sources: ?[]const []const u8 = null,
         id: u32 = 0,
         endpoint: ?[]const u8 = null,
         allowed_src: []const u8 = "0.0.0.0/0",
@@ -507,6 +596,15 @@ pub const Config = struct {
     /// errors so the caller can abort startup. Does NOT run `validate`; the
     /// caller invokes it after loading.
     pub fn fromJson(allocator: std.mem.Allocator, slice: []const u8) !Config {
+        var result: Config = undefined;
+        try parseInto(allocator, slice, &result);
+        return result;
+    }
+
+    // Keep the large fixed-capacity snapshot out of each error-union constant
+    // in size-optimized hub builds. A failed parse never publishes the result.
+    pub fn parseInto(allocator: std.mem.Allocator, slice: []const u8, cfg: *Config) !void {
+        if (slice.len > MAX_INPUT) return error.ConfigTooLarge;
         const parsed = try std.json.parseFromSlice(Wire, allocator, slice, .{
             .ignore_unknown_fields = true,
         });
@@ -520,16 +618,15 @@ pub const Config = struct {
 
         // Parse the role up front: it is a primary attribute that selects the
         // per-role defaults below (listen ports, keepalive).
-        const role: Role = if (std.mem.eql(u8, w.role, "manual"))
-            .manual
-        else if (std.mem.eql(u8, w.role, "hub"))
-            .hub
-        else if (std.mem.eql(u8, w.role, "spoke"))
-            .spoke
-        else
-            return error.InvalidRole;
+        const role = std.meta.stringToEnum(Role, w.role) orelse return error.InvalidRole;
+        if (role.routed()) {
+            // Old files allow extensions. Routed files must catch misspelled grants.
+            const strict = try std.json.parseFromSlice(Wire, allocator, slice, .{});
+            strict.deinit();
+        }
+        if ((role == .routed_hub) != (w.lan_groups != null)) return error.InvalidRoutedConfig;
 
-        var cfg = Config{
+        cfg.* = Config{
             .negotiation_version = w.negotiation_version,
             .local_tun_mtu = w.local_tun_mtu,
             .virtual_subnet = parseCidr(w.virtual_subnet) catch return error.InvalidCidr,
@@ -566,6 +663,13 @@ pub const Config = struct {
 
         if (w.peers.len > MAX_PEERS) return error.TooManyPeers;
         for (w.peers, 0..) |wp, i| {
+            if (wp.allowed_srcs != null) return error.InvalidRoutedConfig;
+            if (!role.routed() and wp.lan_sources != null) return error.InvalidRoutedConfig;
+            const nets = wp.lan_sources orelse &.{};
+            const start = cfg.lans.ends[i];
+            if ((role == .routed_hub and nets.len > MAX_SITE_EXPORTS) or nets.len > MAX_EXPORTS - @as(usize, start)) return error.TooManyRoutes;
+            cfg.lans.ends[i + 1] = @intCast(start + nets.len);
+            for (nets, 0..) |text, j| cfg.lans.pool[start + j] = try parseCidr(text);
             // Every peer must carry a private 64-hex PSK; missing (empty) and
             // wrong-length both fail the length gate, malformed hex fails decode.
             if (wp.psk.len != 64) return error.InvalidPsk;
@@ -576,7 +680,7 @@ pub const Config = struct {
                 .id = wp.id,
                 .endpoint = if (wp.endpoint) |text|
                     parseEndpoint(text) catch return error.InvalidEndpoint
-                else if (role == .hub)
+                else if (role.hubRole())
                     null
                 else
                     return error.InvalidEndpoint,
@@ -588,6 +692,19 @@ pub const Config = struct {
                 return error.InvalidPeerName;
         }
         cfg.peer_count = w.peers.len;
+        for (w.lan_groups orelse &.{}) |group| {
+            if (group.len < 2 or group.len > cfg.peer_count) return error.InvalidGroup;
+            var members = std.StaticBitSet(MAX_PEERS).empty;
+            for (group) |id| {
+                const index = try cfg.slot(id);
+                if (members.isSet(index)) return error.InvalidGroup;
+                members.set(index);
+            }
+            for (0..cfg.peer_count) |index| if (members.isSet(index)) {
+                cfg.lans.groups[index].setUnion(members);
+                cfg.lans.groups[index].unset(index);
+            };
+        }
 
         // Keepalive interval (issue #96): an explicit value wins; otherwise fall
         // back to the role default (spoke → DEFAULT_SPOKE_KEEPALIVE_SECS, else 0),
@@ -597,23 +714,36 @@ pub const Config = struct {
 
         // Simplified-config fields (issue #21). Parse-copy every route out by
         // value so nothing borrows the parse arena.
-        if (w.local_routes.len > MAX_ROUTES) return error.TooManyRoutes;
+        const local_limit: usize = if (role.routed()) cfg.local_routes.len else MAX_ROUTES;
+        if (w.local_routes.len > local_limit) return error.TooManyRoutes;
         for (w.local_routes, 0..) |r, i| {
             cfg.local_routes[i] = parseCidr(r) catch return error.InvalidCidr;
         }
         cfg.local_route_count = w.local_routes.len;
 
-        if (w.remote_routes.len > MAX_ROUTES) return error.TooManyRoutes;
+        const remote_limit: usize = if (role.routed()) cfg.remote_routes.len else MAX_ROUTES;
+        if (w.remote_routes.len > remote_limit) return error.TooManyRoutes;
         for (w.remote_routes, 0..) |r, i| {
             cfg.remote_routes[i] = parseCidr(r) catch return error.InvalidCidr;
         }
         cfg.remote_route_count = w.remote_routes.len;
-
-        return cfg;
     }
 };
 
 const test_endpoint = sys.sockaddr.in{ .family = sys.AF.INET, .port = 1, .addr = 1 };
+
+test "routed configs reject incomplete and ambiguous source declarations" {
+    const a = std.testing.allocator;
+    const peer = "\"peers\":[{\"id\":2,\"psk\":\"" ++ "a" ** 64 ++ "\",\"allowed_src\":\"10.0.0.2/32\",\"lan_sources\":[\"192.168.1.0/24\"]}]}";
+    const hub = "{\"role\":\"routed_hub\",\"local_id\":1,";
+    try std.testing.expectError(error.InvalidRoutedConfig, Config.fromJson(a, hub ++ peer));
+    try std.testing.expectError(error.UnknownField, Config.fromJson(a, hub ++ "\"unknown\":true,\"lan_groups\":[]," ++ peer));
+    try std.testing.expectError(error.InvalidRoutedConfig, Config.fromJson(a, "{\"role\":\"hub\"," ++ peer));
+    try std.testing.expectError(error.InvalidGroup, Config.fromJson(a, hub ++ "\"lan_groups\":[[2,2]]," ++ peer));
+    const cfg = try Config.fromJson(a, hub ++ "\"lan_groups\":[]," ++ peer);
+    try cfg.validate(&.{});
+    try std.testing.expectError(error.SubnetOverlap, cfg.validate(&.{try parseCidr("192.168.1.0/25")}));
+}
 
 test "validate: MTU out of range is rejected" {
     var cfg = Config.default();

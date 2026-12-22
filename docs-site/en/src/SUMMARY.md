@@ -17,6 +17,7 @@
 
 - [Configuration Reference](configuration/reference.md)
 - [Management Network Inventory](configuration/management-inventory.md)
+- [Routed IPv4 Sites](configuration/routed-sites.md)
 - [Roles](configuration/roles.md)
 - [Host Network Plan](configuration/network-plan.md)
 

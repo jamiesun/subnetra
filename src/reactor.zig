@@ -364,7 +364,7 @@ pub const Reactor = struct {
                 self.cInc("drop_tun_no_route");
                 continue; // no route -> drop
             };
-            if (entry.action == .drop) {
+            if (entry.action == .drop or self.registry.role == .routed_hub) {
                 self.cInc("drop_tun_drop_rule");
                 continue;
             }
@@ -456,7 +456,7 @@ pub const Reactor = struct {
             self.cInc("drop_udp_not_ipv4");
             return;
         };
-        if (!src_peer.allowed_src.contains(isrc)) {
+        if (!self.registry.owns(src_peer, isrc)) {
             self.cInc("drop_udp_spoof");
             return;
         }
@@ -475,7 +475,7 @@ pub const Reactor = struct {
             self.cInc("drop_udp_no_route");
             return; // no route -> drop
         };
-        if (entry.action == .drop) {
+        if (entry.action == .drop or (self.registry.role == .routed_hub and entry.target == peer.LOCAL_TARGET)) {
             self.cInc("drop_udp_drop_rule");
             return;
         }
@@ -499,6 +499,10 @@ pub const Reactor = struct {
         if (dst_peer.id == src_peer.id) {
             self.cInc("drop_udp_no_reflect");
             return; // no-reflect guard
+        }
+        if (!self.registry.permitsRelay(src_peer, dst_peer, isrc, dst)) {
+            self.cInc("drop_udp_drop_rule");
+            return;
         }
         if (pkt.len > wire_v1.MAX_PLAINTEXT) {
             self.cInc("drop_udp_oversized");
@@ -606,7 +610,7 @@ pub const Reactor = struct {
         if (p.endpoint) |old| {
             if (old.addr == src.addr and old.port == src.port) return;
         }
-        p.endpoint = src;
+        self.registry.learnEndpoint(p, src);
         self.cInc("udp_endpoint_learned");
     }
 };
@@ -795,6 +799,41 @@ test "return path changes only for source-checked data or an empty keepalive" {
         try std.testing.expect(sameEndpoint(p.endpoint, moved));
         try std.testing.expectEqual(@as(usize, 1), p.rx_fd_index);
     }
+}
+
+test "routed ingress learns only from an assigned LAN and rejects a wrong next hop" {
+    var reg = peer.PeerRegistry.init(1);
+    reg.role = .routed_hub;
+    const p = try reg.add(@splat(1), 2, null, try policy.parseCidr("10.70.0.2/32"), TEST_EPOCH);
+    _ = try reg.add(@splat(2), 3, null, try policy.parseCidr("10.70.0.3/32"), TEST_EPOCH);
+    reg.lans.ends[1] = 1;
+    reg.lans.ends[2] = 2;
+    reg.lans.pool[0] = try policy.parseCidr("192.168.10.0/24");
+    reg.lans.pool[1] = try policy.parseCidr("192.168.20.0/24");
+    reg.lans.groups[0].set(1);
+    const routes = [_]policy.PolicyEntry{.{
+        .src = try policy.parseCidr("0.0.0.0/0"),
+        .dst = try policy.parseCidr("192.168.30.0/24"),
+        .action = .forward,
+        .target = 3,
+    }};
+    const tree = policy.PolicyTree{ .entries = &routes };
+    var active = policy.ActiveTree.init(&tree);
+    var r = Reactor.init(-1, -1, null, &active, &reg);
+    var counters: stats.Counters = .{};
+    r.counters = &counters;
+    var tx = crypto.TxSession.init(p.rx.link_key, TEST_EPOCH);
+    var wire: [wire_v1.MAX_WIRE]u8 = undefined;
+    for ([_]u8{ 10, 20 }, 0..) |lan, i| {
+        const pkt = ipPkt(.{ 192, 168, lan, 1 }, .{ 192, 168, 30, 2 });
+        const n = wire_v1.encodeEgress(&tx, 2, &pkt, &wire);
+        r.processIngress(wire[0..n], fakeAddr(@intCast(3000 + i)), i);
+    }
+    try std.testing.expectEqual(1, counters.drop_udp_drop_rule);
+    try std.testing.expectEqual(1, counters.drop_udp_spoof);
+    try std.testing.expectEqual(0, counters.relay_packets);
+    try std.testing.expect(sameEndpoint(p.endpoint, fakeAddr(3000)));
+    try std.testing.expectEqual(0, p.rx_fd_index);
 }
 
 test "a pending hub link drops without sealing or buffering packets" {

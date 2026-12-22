@@ -56,7 +56,7 @@ subnetra --version | --help
 
 | Flag | Argument | Description |
 |---|---|---|
-| `--src` | CIDR | Match on the inner **source** prefix (e.g. `192.168.1.0/24`, or `0.0.0.0/0` for any). |
+| `--src` | CIDR | Required serialized field. Routing matches the destination only. Use peer source bindings and [LAN groups](../configuration/routed-sites.md) for source restrictions. |
 | `--dst` | CIDR | Match on the inner **destination** prefix (longest-prefix wins). |
 | `--action` | `forward` | The action. (v1 routes by forwarding to a target; unrouted traffic is dropped.) |
 | `--target` | mesh id | Where to send a match: a peer's mesh **id**, or **`0`** for *local delivery* to this node's own TUN. |
@@ -78,8 +78,8 @@ subnetra save
 ```
 
 > Rules injected at runtime layer on top of any policy derived from a
-> [`role`](../configuration/roles.md). Use `subnetra save` to persist the active
-> tree so it survives a restart.
+> [`role`](../configuration/roles.md). `subnetra save` writes a snapshot. Reapply
+> operator-added rules explicitly after restart.
 
 ## Environment
 

@@ -149,6 +149,8 @@ fn emitRoute(w: *Appender, dialect: Dialect, name: []const u8, net: config.Cidr)
     }
 }
 
+pub const MAX_PLAN = 2048 + 128 * (config.MAX_EXPORTS + 1);
+
 /// Emit the optional MSS-clamp guidance appropriate to the platform's firewall.
 fn emitMssHint(w: *Appender, dialect: Dialect) !void {
     switch (dialect) {
@@ -197,14 +199,19 @@ pub fn render(out: []u8, cfg: config.Config, tun_name: []const u8, path_mtu: u16
     //      kernel never hands oversized inner packets to the data plane.
     try emitLink(w, dialect, tun_name, cfg.local_tun_mtu, cfg.local_tun_ip);
 
-    // 3) Routes for the remote subnets reachable through the tunnel, derived
-    //    from each peer's allowed_src. A permissive 0.0.0.0/0 is skipped (adding
+    // 3) Routed spokes use their imports; a pure routed relay needs no host
+    //    routes. Legacy roles use allowed_src. A permissive /0 is skipped (adding
     //    a default route via the tunnel would blackhole all host traffic).
     try w.writeAll("# routes to remote subnets reachable via the tunnel:\n");
     var any_route = false;
     var i: usize = 0;
-    while (i < cfg.peer_count) : (i += 1) {
-        const net = networkOf(cfg.peers[i].allowed_src);
+    const count = switch (cfg.role) {
+        .routed_hub => 0,
+        .routed_spoke => cfg.remote_route_count,
+        else => cfg.peer_count,
+    };
+    while (i < count) : (i += 1) {
+        const net = networkOf(if (cfg.role == .routed_spoke) cfg.remote_routes[i] else cfg.peers[i].allowed_src);
         if (net.prefix == 0) {
             try w.print("# (peer id {d}: allowed_src is 0.0.0.0/0 — no route emitted; set a specific prefix)\n", .{cfg.peers[i].id});
             continue;

@@ -103,6 +103,11 @@ The tool generates and checks the peer assignments and keys, writes private node
 files, and preserves existing assignments on rerun. Keep the provisioning state
 on the operator workstation; never distribute it to a spoke.
 
+For 33–128 spokes build with `-Dmax-peers=128` on the provisioning machine and
+hub. See [Routed IPv4 sites](../docs-site/en/src/configuration/routed-sites.md)
+for multiple LANs, per-site access groups, upgrade order and rollback. The
+generator reports changed filenames without printing their contents.
+
 ```sh
 zig build tool:config-gen
 zig-out/tools/config-gen --inventory inventory.json --out ./management-mesh
@@ -125,6 +130,14 @@ zig-out/tools/crypto-bench --iters 200000
 ```
 
 ### `forward-bench` (issue #101)
+For two or more peers, the `mixed route + ID + grant` result exercises a
+management address and a LAN per peer. To measure the 256-rule case:
+
+```sh
+zig build tool:forward-bench -Dmax-peers=128
+zig-out/tools/forward-bench --peers 128 --iters 15000 --size 64
+```
+
 Micro-benchmark the data-plane **forwarding** hot path around the AEAD using the
 live `reactor`/`policy`/`peer` primitives, with no network I/O. Times two
 pipelines — tx (`ipv4Dst` → `PolicyTree.match` → `findById` → `encodeEgress`) and

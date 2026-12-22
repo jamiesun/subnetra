@@ -8,10 +8,10 @@ that e2e must actually **run** — a skip is treated as a failure.
 ## TL;DR
 
 ```bash
-# On a Linux host/container that has root, /dev/net/tun, ip, tcpdump, ping, zig:
-sudo scripts/release-gate.sh
-# exit 0  => release-certifiable (evidence block printed)
-# exit !=0 => DO NOT release
+# From the repo root on an isolated Linux host with full Git history:
+sudo env "PATH=$PATH" SUBNETRA_SOAK_SECS=600 bash scripts/release-gate.sh
+bash test/integration/sites.sh
+# Both commands must succeed. Also verify deployment-specific canaries.
 ```
 
 The same gate runs automatically in CI on every `v*` tag via the `release-gate`
@@ -41,6 +41,7 @@ In that mode every missing prerequisite is a **hard failure** (not a skip):
 | `ping` (iputils)   | drives end-to-end delivery + RCU hot-update test | distro package `iputils-ping` |
 | `nft` (nftables)   | source NAT in the isolated management-overlay test | distro package `nftables` |
 | `python3`          | validates provisioning permissions, status and recovery samples | distro package `python3` |
+| `jq` and `git` | exporter test and pinned 0.9.0/0.10.0 builds | distro packages `jq` and `git`; use full history |
 | `zig` 0.16.0       | native + foreign cross-build                     | pinned tarball (see workflows) |
 
 A privileged container is the simplest way to get all of this:
@@ -71,6 +72,14 @@ Run in order; any failure aborts the whole gate:
    role-only delivery through NAT, MTU boundaries and recovery after remap, outage
    and restart. Set `SUBNETRA_V090_DAEMON` to a prior binary for mixed-version and
    rollback checks in the same topology. See [validation](management-overlay-validation.md).
+
+7. **Routed and mixed-version networks** — the separate `sites.sh` step in CI
+   and release jobs builds the 128-peer profile and both prior versions. It checks
+   unchanged wire vectors and the exporter, then runs `sites.py` in 131 isolated
+   network namespaces. See [routed sites](routed-sites-plan.md). Linux amd64 and
+   arm64 release jobs include a separate `-hub128.tar.gz` with daemon and CLI in
+   `bin/` and provisioning tools in `tools/`. The standard installer keeps its
+   32-peer distribution.
 
 ## Evidence
 

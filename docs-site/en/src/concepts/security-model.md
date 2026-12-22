@@ -108,7 +108,8 @@ to opt out (readable cleartext header for packet-capture debugging).
 ## Inner-source binding (anti-spoofing)
 
 Each peer declares an `allowed_src` CIDR. After decryption, the receiver checks the
-**inner IPv4 source address** against that peer's `allowed_src`; a packet whose
+**inner IPv4 source address** against that peer's `allowed_src` and, on
+[routed sites](../configuration/routed-sites.md), its `lan_sources`; a packet whose
 inner source falls outside the allowed range is dropped (counted as `spoof`). This
 prevents an authenticated peer from injecting traffic that impersonates another
 node's address space.

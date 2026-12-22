@@ -71,6 +71,31 @@ The scripted `.rsc` files in `deploy/routeros/` automate steps 1–4 (and a matc
 teardown). Follow the full guide for the exact commands, including LAN publishing
 and the NAT/endpoint notes for NATed spokes.
 
+## Multiple LANs behind the container
+
+For [routed sites](../configuration/routed-sites.md), use the generated
+`routed_spoke` file. On the east router, point the management network at the
+container. After granting east and west a shared LAN group, also route west's
+LAN to the container. Check for pre-existing routes before adding any.
+
+```routeros
+/ip/route/add dst-address=10.70.0.0/24 gateway=172.30.66.2 comment=subnetra-management
+/ip/route/add dst-address=192.168.20.0/24 gateway=172.30.66.2 comment=subnetra-west
+```
+
+Inside the container apply its generated host plan, enable IPv4 forwarding and
+route both local LANs back to RouterOS via the veth:
+
+```sh
+ip route add 192.168.10.0/24 via 172.30.66.1
+ip route add 172.16.10.0/24 via 172.30.66.1
+```
+
+Allow only intended forwarded traffic and avoid masquerading the LAN sources.
+Check the return routes on west too. Test end-to-end with actual LAN clients.
+On withdrawal remove only the added routes after revoking the group on the hub.
+The single-LAN container scripts need these additional routes managed separately.
+
 ## Endpoint roaming note
 
 Protocol-level endpoint learning means the hub re-learns a NATed spoke's endpoint

@@ -16,7 +16,7 @@ const std = @import("std");
 const bt = @import("subnetra");
 const build_options = @import("build_options");
 
-const CONFIG_MAX = 64 * 1024;
+const CONFIG_MAX = bt.config.MAX_INPUT;
 
 /// Fixed, clock-independent epoch used only to satisfy `PeerRegistry.fromConfig`
 /// (it binds the transmit session but is irrelevant to the structural checks the
@@ -75,6 +75,11 @@ fn lint(allocator: std.mem.Allocator, slice: []const u8) !Summary {
     const cfg = try bt.config.Config.fromJson(allocator, slice);
     try cfg.validate(&.{});
     _ = try bt.peer.PeerRegistry.fromConfig(cfg, SYNTH_EPOCH);
+    var entries: [bt.config.MAX_INITIAL]bt.policy.PolicyEntry = undefined;
+    _ = try bt.policy.deriveInitialPolicy(cfg, &entries);
+    if (cfg.role == .spoke and cfg.remote_route_count != 0 and
+        (cfg.remote_route_count != 1 or !std.meta.eql(cfg.remote_routes[0], cfg.peers[0].allowed_src)))
+        std.debug.print("warning: legacy network plan uses allowed_src; review remote_routes separately\n", .{});
     return .{
         .role = @tagName(cfg.role),
         .local_id = cfg.local_id,
@@ -102,7 +107,7 @@ pub fn main(init: std.process.Init) !void {
 
     const path = firstPositional(args) orelse "config.json";
 
-    var buf: [CONFIG_MAX]u8 = undefined;
+    var buf: [CONFIG_MAX + 1]u8 = undefined;
     const slice = readFile(io, path, &buf) catch |err| {
         var ebuf: [256]u8 = undefined;
         const msg = std.fmt.bufPrint(&ebuf, "config-lint: cannot read {s}: {s}\n", .{ path, @errorName(err) }) catch return err;

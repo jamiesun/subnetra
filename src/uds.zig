@@ -45,24 +45,16 @@ pub const SAVE_PATH = if (builtin.os.tag == .macos)
 else
     "/run/subnetra/subnetra.policy";
 
-/// Headroom for operator-added policy rules layered on top of the role-derived
-/// table (one forward rule per spoke + route rules). 224 leaves ample room for
-/// manual `policy add` rules; with the default `config.MAX_PEERS = 32` the table
-/// is 32 + MAX_ROUTES*2 + 224 = 272 entries.
+/// Preserve the v1 policy and reply budgets. Routed hubs use up to 128
+/// additional entries for LAN ownership, leaving 112 operator slots.
 const POLICY_HEADROOM: usize = 224;
 
-/// Upper bound on installed policy rules. Derived from `config.MAX_PEERS` so a
-/// larger peer table can never overflow the hub's role-derived forwarding rules
-/// (one per spoke) plus route rules, with `POLICY_HEADROOM` left for manual
-/// rules. The control plane keeps two fixed buffers of this size (double-buffered
-/// RCU), so memory is allocation-free and bounded.
+/// Both RCU buffers hold this many rules (272 / 368 for the shipped profiles).
 pub const MAX_POLICY_ENTRIES = config.MAX_PEERS + config.MAX_ROUTES * 2 + POLICY_HEADROOM;
 
 comptime {
-    // A role=hub derives one forward rule per peer plus up to MAX_ROUTES*2 route
-    // rules; the table must always hold at least that many or daemon startup
-    // (policy bind) would fail.
-    std.debug.assert(MAX_POLICY_ENTRIES >= config.MAX_PEERS + config.MAX_ROUTES * 2);
+    std.debug.assert(MAX_POLICY_ENTRIES >= config.MAX_INITIAL);
+    std.debug.assert(MAX_REPLY <= 65536);
 }
 
 /// Per-tick datagram budget: `handle()` processes at most this many commands per
@@ -110,6 +102,7 @@ pub const ControlError = error{
 
 /// Errors surfaced to the subnetra client.
 pub const ClientError = error{
+    ReplyTooLarge,
     Unsupported,
     SocketFailed,
     BindFailed,
@@ -347,8 +340,9 @@ pub fn request(path: []const u8, line: []const u8, out: []u8, timeout_ms: i32) C
         break;
     }
 
-    const rrc = sys.recvfrom(fd, out.ptr, out.len, 0, null, null);
+    const rrc = sys.recvfrom(fd, out.ptr, out.len, sys.MSG.TRUNC, null, null);
     if (sys.errno(rrc) != .SUCCESS) return error.NoResponse;
+    if (rrc > out.len) return error.ReplyTooLarge;
     return out[0..@intCast(rrc)];
 }
 
@@ -445,6 +439,10 @@ pub fn formatStatus(
             pr.allowed_src.prefix,
             pr.last_seen_wall_ns,
         });
+        for (registry.lans.sources(i)) |net| {
+            var buf: [20]u8 = undefined;
+            W.p(out, &len, "    lan_source={s}\n", .{formatCidr(net, &buf)});
+        }
     }
 
     const c = counters;
@@ -563,7 +561,17 @@ pub fn formatStatusJson(
         } else {
             W.p(out, &len, "null", .{});
         }
-        W.p(out, &len, ",\"online\":{s}}}", .{if (online) "true" else "false"});
+        W.p(out, &len, ",\"online\":{s}", .{if (online) "true" else "false"});
+        const extras = registry.lans.sources(i);
+        if (extras.len > 0) {
+            W.p(out, &len, ",\"lan_sources\":[", .{});
+            for (extras, 0..) |net, j| {
+                var buf: [20]u8 = undefined;
+                W.p(out, &len, "{s}\"{s}\"", .{ if (j == 0) "" else ",", formatCidr(net, &buf) });
+            }
+            W.p(out, &len, "]", .{});
+        }
+        W.p(out, &len, "}}", .{});
     }
 
     W.p(out, &len, "],\"counters\":{{", .{});
@@ -595,6 +603,7 @@ pub const Control = struct {
     /// written, so the data plane never observes a half-built tree.
     bufs: [2][MAX_POLICY_ENTRIES]policy.PolicyEntry = undefined,
     trees: [2]policy.PolicyTree = undefined,
+    bootstrap_order: [MAX_POLICY_ENTRIES]u16 = undefined,
     cur: usize = 0,
     count: usize = 0,
     rxbuf: [RX_BUF]u8 = undefined,
@@ -637,7 +646,7 @@ pub const Control = struct {
         self.cur = 0;
         self.count = initial.len;
         @memcpy(self.bufs[0][0..initial.len], initial);
-        self.trees[0] = .{ .entries = self.bufs[0][0..initial.len] };
+        self.trees[0] = policy.PolicyTree.bootstrap(self.bufs[0][0..initial.len], &self.bootstrap_order);
         self.active = active;
         _ = active.swap(&self.trees[0]);
 
@@ -678,7 +687,7 @@ pub const Control = struct {
         @memcpy(self.bufs[next][0..self.count], self.bufs[self.cur][0..self.count]);
         self.bufs[next][self.count] = entry;
         const new_count = self.count + 1;
-        self.trees[next] = .{ .entries = self.bufs[next][0..new_count] };
+        self.trees[next] = .{ .entries = self.bufs[next][0..new_count], .order = self.trees[self.cur].order };
         _ = self.active.swap(&self.trees[next]);
         self.cur = next;
         self.count = new_count;
@@ -980,6 +989,31 @@ test "formatStatusJson: valid versioned schema, derived age/online, no secrets (
     try std.testing.expectEqual(@as(i64, 7), ctr.get("keepalive_tx").?.integer);
     try std.testing.expectEqual(@as(i64, 2), ctr.get("drop_udp_spoof").?.integer);
     try std.testing.expect(ctr.get("drop_udp_auth_or_invalid") != null);
+}
+
+test "routed status fits one profile-sized datagram with maximum-width fields" {
+    var reg = peer.PeerRegistry.init(1);
+    const net = try config.parseCidr("192.168.222.222/32");
+    const ep = try config.parseEndpoint("192.168.222.222:65535");
+    @memset(&reg.lans.pool, net);
+    for (0..config.MAX_PEERS) |i| {
+        const p = try reg.add(@splat(1), @intCast(65535 - i), null, net, 1);
+        p.endpoint = ep;
+        p.name_len = p.name.len;
+        @memset(&p.name, '"');
+        p.last_seen_wall_ns = 10_000_000_000_000_000_000;
+        reg.lans.ends[i + 1] = @intCast((i + 1) * config.MAX_EXPORTS / config.MAX_PEERS);
+    }
+    const meta = DaemonMeta{ .version = "255.255.255", .mode = "raw_direct", .local_id = 65535, .listen_port = 65535, .tun_name = "abcdefghijklmno" };
+    var c = stats.Counters{};
+    inline for (std.meta.fields(stats.Counters)) |f| @field(c, f.name) = std.math.maxInt(u64);
+    var buf: [MAX_REPLY]u8 = undefined;
+    var full: [65536]u8 = undefined;
+    const text = formatStatusJson(&buf, meta, &reg, &c, std.math.maxInt(u64), 90);
+    try std.testing.expectEqualStrings(formatStatusJson(&full, meta, &reg, &c, std.math.maxInt(u64), 90), text);
+    const doc = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, text, .{});
+    defer doc.deinit();
+    try std.testing.expectEqual(config.MAX_PEERS, doc.value.object.get("peers").?.array.items.len);
 }
 
 /// Send one command datagram to a bound control socket at `path`.

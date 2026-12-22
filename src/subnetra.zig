@@ -103,7 +103,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             bt.uds.send(path, line) catch |err| failRequest(err, path);
         },
         .policy_show, .save, .status, .status_json => {
-            var out: [bt.uds.MAX_REPLY]u8 = undefined;
+            var out: [65536]u8 = undefined;
             const reply = bt.uds.request(path, line, &out, REQUEST_TIMEOUT_MS) catch |err| failRequest(err, path);
             writeStdout(reply);
         },

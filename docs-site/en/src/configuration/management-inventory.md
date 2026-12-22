@@ -40,10 +40,10 @@ Optional fields:
 | `underlay_subnets` | List of physical CIDRs to check for overlap with the management subnet before generating configs (for example `["192.168.88.0/24"]`). It is not a discovery scan. |
 | `legacy_endpoints` | Only for a hub that needs old-format configs. List one `{"name":"branch-01","endpoint":"198.51.100.2:18020"}` per spoke with distinct, real numeric endpoints. Omit on a receive-first hub. |
 
-Unknown fields are rejected. The inventory describes management addresses, not
-exported LANs or a default route. Use [manual site routing](roles.md) for cases
-outside this profile; don't widen a peer's trust to `0.0.0.0/0` to make multiple
-unrelated prefixes fit the v1 single-prefix model.
+Unknown fields are rejected. Omit `routing` for the original management profile.
+See [Routed IPv4 sites](routed-sites.md) for `routing.exports` and
+`routing.lan_groups`. Never widen a peer's trust to `0.0.0.0/0` to accommodate
+multiple unrelated prefixes.
 
 ## 2. Generate and validate
 
