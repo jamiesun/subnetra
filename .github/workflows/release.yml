@@ -42,6 +42,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
       - name: Install Zig ${{ env.ZIG_VERSION }}
         run: |
@@ -58,7 +60,7 @@ jobs:
         run: sudo modprobe tun
 
       - name: Install management-overlay test tools
-        run: sudo apt-get install -y -qq nftables
+        run: sudo apt-get install -y -qq nftables jq
 
       # SUBNETRA_RELEASE_GATE=1 makes any SKIP a HARD FAILURE: the release is only
       # certified if the live privileged netns relay e2e actually runs and passes.
@@ -68,6 +70,9 @@ jobs:
           sudo --preserve-env=PATH,SUBNETRA_RELEASE_GATE,GITHUB_STEP_SUMMARY \
             env "PATH=$PATH" SUBNETRA_RELEASE_GATE=1 \
             bash test/integration/run.sh
+
+      - name: Mixed-version and routed 128-spoke acceptance
+        run: bash test/integration/sites.sh
 
   binaries:
     name: Build static binaries (${{ matrix.arch }})
@@ -139,6 +144,20 @@ jobs:
           tar -C dist -czf "dist/${stage}.tar.gz" "$stage"
           rm -rf "dist/$stage"
           ls -l dist
+
+      - name: Package matched 128-peer hub and provisioning tools
+        if: matrix.arch == 'arm64' || matrix.arch == 'amd64'
+        run: |
+          set -euo pipefail
+          stage="subnetra-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}-hub128"
+          zig build install tool:config-gen tool:config-lint -Dmax-peers=128 \
+            -Dtarget="${{ matrix.target }}" -Doptimize=ReleaseSmall --prefix "dist/$stage"
+          for bin in "dist/$stage"/{bin,tools}/*; do
+            test "$(stat -c%s "$bin")" -le 524288
+            if readelf -l "$bin" | grep -q INTERP; then exit 1; fi
+          done
+          cp README.md LICENSE docs-site/en/src/configuration/routed-sites.md "dist/$stage/"
+          tar -C dist -czf "dist/${stage}.tar.gz" "$stage"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v5

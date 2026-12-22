@@ -196,11 +196,10 @@ not need the hub's larger cap. The control-plane policy-table size
 (`MAX_POLICY_ENTRIES`) is **derived** from this value, so raising the cap grows
 the policy capacity automatically (the default 32 yields a 272-entry table).
 
-Raising it much higher trades memory and latency for capacity: the reactor is a
-single-threaded, per-packet `O(N)` scan over peers (and, with `obfuscate` on, a
-trial de-obfuscation per inbound datagram), so very large meshes are better
-served by **splitting into several hubs** than by one hub with hundreds of
-spokes.
+The [routed sites](../configuration/routed-sites.md) build indexes peer IDs,
+caches endpoint hints and binary-searches large disjoint bootstrap tables.
+Unknown endpoints still use a bounded linear fallback. Install the matching
+CLI before expansion so full policy and status replies fit its buffer.
 
 > **ARMv5 note:** ARMv5 has no hardware atomics, so the standard library's
 > threaded I/O scaffolding references legacy `__sync_*` intrinsics that musl does

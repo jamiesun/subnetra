@@ -1,7 +1,7 @@
 # Roles
 
 Instead of hand-injecting `subnetra policy add` rules, set a **`role`** and let the
-daemon derive the forwarding table at boot. Three roles are available; `role`
+daemon derive the forwarding table at boot. Five roles are available; `role`
 defaults to `"manual"`.
 
 | Role | Derives policy? | Typical node |
@@ -9,6 +9,10 @@ defaults to `"manual"`.
 | `manual` | No (empty initial policy — inject rules yourself) | Custom setups, backward compatibility |
 | `spoke` | Yes — local targets + everything else via the hub | Branch office, RouterOS container, Mac |
 | `hub` | Yes — one forward rule per spoke's `allowed_src` | The central relay |
+| `routed_hub` | Yes — management and LAN ownership with explicit LAN groups | Multi-site relay |
+| `routed_spoke` | Yes — management and exact LAN imports and exports | Gateway or monitoring station |
+
+Use [Routed IPv4 sites](routed-sites.md) for multiple prefixes per link.
 
 You can always layer extra `subnetra policy` rules on top of a derived table at
 runtime.
@@ -61,7 +65,7 @@ sudo subnetra policy add --src 0.0.0.0/0 --dst 10.0.0.9/32  --action forward --t
 sudo subnetra policy add --src 0.0.0.0/0 --dst 10.0.0.32/27 --action forward --target 5
 sudo subnetra policy add --src 0.0.0.0/0 --dst 10.0.0.0/24  --action forward --target 1
 sudo subnetra policy show      # verify ordering
-sudo subnetra save             # persist across restarts
+sudo subnetra save             # snapshot for explicit replay after restart
 ```
 
 Each peer must still carry the right `allowed_src` for the inner sources it is allowed
@@ -90,9 +94,9 @@ This derives, automatically:
 - `10.0.0.2/32 → LOCAL` (deliver to this node's own TUN)
 - `10.0.0.0/24 → hub(id 1)` (everything else goes through the relay)
 
-To publish a LAN behind the spoke (Site-to-Site), add it to `local_routes`
-(e.g. `["10.0.0.2/32", "192.168.2.0/24"]`) so the derived table delivers that
-prefix locally.
+`local_routes` controls local delivery only. The hub must also authorize the LAN
+as an inner source and other sites need routes back. Use the routed profiles
+to retain a separate management address alongside the LAN.
 
 ### Built-in NAT keepalive
 

@@ -32,7 +32,7 @@ comptime {
 }
 
 const CONFIG_PATH = "config.json";
-const CONFIG_MAX = 64 * 1024;
+const CONFIG_MAX = bt.config.MAX_INPUT;
 const DEFAULT_TUN = "snr0";
 
 const USAGE =
@@ -111,21 +111,25 @@ fn resolveConfigPath(args: std.process.Args, environ: anytype, buf: []u8) !struc
 /// missing EXPLICIT path (--config/SUBNETRA_CONFIG) is an error so a typo'd path
 /// never silently runs on built-in defaults. Malformed JSON or an unreadable file
 /// is propagated so startup aborts.
-fn loadConfig(allocator: std.mem.Allocator, path: [:0]const u8, explicit: bool) !bt.config.Config {
+fn loadConfig(allocator: std.mem.Allocator, path: [:0]const u8, explicit: bool, out: *bt.config.Config) !void {
     const fd = std.posix.openatZ(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY }, 0) catch |err| switch (err) {
-        error.FileNotFound => return if (explicit) error.ConfigNotFound else bt.config.Config.default(),
+        error.FileNotFound => {
+            if (explicit) return error.ConfigNotFound;
+            out.* = bt.config.Config.default();
+            return;
+        },
         else => return error.ConfigOpenFailed,
     };
     defer _ = std.posix.system.close(fd);
 
-    var buf: [CONFIG_MAX]u8 = undefined;
+    var buf: [CONFIG_MAX + 1]u8 = undefined;
     var total: usize = 0;
     while (total < buf.len) {
         const n = std.posix.read(fd, buf[total..]) catch return error.ConfigReadFailed;
         if (n == 0) break;
         total += n;
     }
-    return bt.config.Config.fromJson(allocator, buf[0..total]);
+    try bt.config.Config.parseInto(allocator, buf[0..total], out);
 }
 
 /// Open and bind a non-blocking IPv4 UDP socket on 0.0.0.0:`port`.
@@ -186,7 +190,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
         std.debug.print("config path invalid: {s}\n", .{@errorName(err)});
         return err;
     };
-    const cfg = loadConfig(std.heap.page_allocator, resolved.path, resolved.explicit) catch |err| {
+    var cfg: bt.config.Config = undefined;
+    loadConfig(std.heap.page_allocator, resolved.path, resolved.explicit, &cfg) catch |err| {
         std.debug.print("config load failed ({s}): {s}\n", .{ resolved.path, @errorName(err) });
         return err;
     };
@@ -210,6 +215,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
         return err;
     };
 
+    var initial_buf: [bt.config.MAX_INITIAL]bt.policy.PolicyEntry = undefined;
+    const initial_policy = try bt.policy.deriveInitialPolicy(cfg, &initial_buf);
     if (hasFlag(init.args, "--check")) {
         std.debug.print(
             "subnetra v{s} (mtu={d}, udp_ports={any}, mode={s}, local_id={d}, peers={d}) [config ok]\n",
@@ -228,7 +235,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             }
         else
             bt.netplan.DEFAULT_PATH_MTU;
-        var plan_buf: [8192]u8 = undefined;
+        var plan_buf: [bt.netplan.MAX_PLAN]u8 = undefined;
         // macOS utun names are kernel-assigned (`utunN`) and not known until the
         // device opens, so the pre-flight plan prints the `utunN` placeholder;
         // Linux uses the configured interface name. The command dialect
@@ -306,16 +313,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // reactor, so plain increments are race-free.
     var counters = bt.stats.Counters{};
 
-    // The policy tree's bootstrap depends on `role` (issue #21): `manual` starts
-    // empty (operators install rules via subnetra), `hub`/`spoke` auto-derive the
-    // initial forwarding/delivery rules from the config. Derived AFTER the peer
-    // registry so every target id is known-valid. The buffer must outlive the
-    // bindInPlace call (which copies it into the Control's double buffer).
-    var initial_buf: [bt.config.MAX_PEERS + bt.config.MAX_ROUTES * 2]bt.policy.PolicyEntry = undefined;
-    const initial_policy = bt.policy.deriveInitialPolicy(cfg, &initial_buf) catch |err| {
-        std.debug.print("initial policy derivation failed: {s}\n", .{@errorName(err)});
-        return err;
-    };
     var empty = bt.policy.PolicyTree{ .entries = &.{} };
     var active = bt.policy.ActiveTree.init(&empty);
     var control: bt.uds.Control = undefined;
@@ -352,7 +349,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // the same hub `deriveInitialPolicy` routes the overlay default to), holding
     // the NAT pinhole open with no external pinger. Hub/manual nodes leave
     // keepalive_ns == 0, so the reactor adds zero timer overhead.
-    if (cfg.role == .spoke and cfg.keepalive_secs > 0 and cfg.peer_count > 0) {
+    if (cfg.role.spokeRole() and cfg.keepalive_secs > 0 and cfg.peer_count > 0) {
         reactor.keepalive_ns = @as(u64, cfg.keepalive_secs) * std.time.ns_per_s;
         reactor.keepalive_peer_id = cfg.peers[0].id;
     }

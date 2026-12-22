@@ -2,7 +2,7 @@
 
 The daemon reads a single `config.json` from its working directory (override with
 `--config <path>`). If the file is missing it falls back to a compiled-in default.
-The parser is strict: unknown shapes, invalid CIDRs, or values out of range cause
+Legacy roles ignore unknown fields. Routed roles reject unknown fields. Invalid CIDRs or values out of range cause
 a **fail-closed** startup. Validate any change with `subnetrad --check` before
 deploying.
 
@@ -35,7 +35,8 @@ A minimal example (`config.example.json`):
 | `local_tun_ip` | CIDR | _(unset)_ | This node's own overlay address (host + prefix), e.g. `10.0.0.2/24`. Emitted in the [host network plan](network-plan.md) to address the TUN; the daemon never configures host addressing itself. `role=spoke` needs a local target (this **or** `local_routes`) and uses it as the spoke's reachable IP. For a `role=hub` it is **optional** — the derived table forwards only to spokes, so leaving it unset keeps the hub a pure relay that is **not reachable** on the overlay; set it (and add a local-delivery rule) only if you need to reach the hub itself ([details](roles.md#reaching-the-hub-itself)). |
 | `local_id` | integer | `0` | This node's mesh id. Must be **non-zero**, fit a `u16` (`1–65535`), and be distinct from every peer id when `peers` is non-empty. `0` means "single-node / no mesh". |
 | `peers` | array | `[]` | The configured mesh peers (fixed capacity, zero-allocation). See [Peer fields](#peer-fields). |
-| `role` | string | `"manual"` | `manual`, `hub`, or `spoke`. Controls bootstrap-policy derivation — see [Roles](roles.md). |
+| `role` | string | `"manual"` | `manual`, `hub`, `spoke`, `routed_hub` or `routed_spoke`. See [Roles](roles.md). |
+| `lan_groups` | array of ID arrays | unset | Required on `routed_hub` only. See [Routed IPv4 sites](routed-sites.md). |
 | `local_routes` | array of CIDR | `[]` | `role=spoke`: subnets this node delivers **locally** (to its own TUN/host). When empty, `local_tun_ip` (as a `/32`) is used. |
 | `remote_routes` | array of CIDR | `[]` | `role=spoke`: subnets reachable **through** the hub. When empty, the spoke routes `virtual_subnet` to the hub. |
 | `keepalive_secs` | integer | role default | Built-in spoke→hub NAT keepalive interval. `0` disables it (hub/manual default). A NATed `spoke` defaults to `20`. With `obfuscate` on, each interval is randomized within `[secs/2, secs]` so the cadence is not a fingerprint. |
@@ -52,6 +53,7 @@ Each entry of `peers[]`:
 | `allowed_src` | CIDR | `0.0.0.0/0` | The inner-source range this peer is permitted to send. A decrypted packet whose inner IPv4 source falls outside is dropped (`spoof`). **Set this explicitly** — the permissive default disables anti-spoofing. |
 | `psk` | hex string | — | This link's **private** 32-byte pre-shared key (64 hex chars). Required, non-zero, and **unique per link**. Generate with `openssl rand -hex 32`. |
 | `name` | string | `""` | Optional human-readable label. Over-long or non-printable values are rejected. |
+| `lan_sources` | array of CIDRs | unset | Additional exact source bindings on routed roles only. The primary `allowed_src` is required on those roles. |
 
 > **There is no mesh-wide `psk`.** Every link carries its own key. A config that
 > still has a top-level `psk` is rejected with `InvalidPsk`; reusing one PSK across
@@ -68,8 +70,8 @@ Each entry of `peers[]`:
 startup:
 
 - **MTU range:** `local_tun_mtu` must be 68–1500.
-- **Subnet overlap:** the virtual subnet must not collide with the host's physical
-  subnet in a way that would blackhole traffic.
+- **Subnet overlap:** the generator checks declared underlays. `--check` validates
+  the supplied file; compare it with actual host routes separately.
 - **Mesh ids:** `local_id` is non-zero and distinct from every peer id.
 - **Unique PSKs:** no PSK is shared across peers (`DuplicatePsk`); no top-level
   `psk` (`InvalidPsk`).

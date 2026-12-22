@@ -4,6 +4,11 @@ This guide documents the RouterOS-specific deployment shape for Subnetra. Use it
 when a MikroTik/RouterOS device is a **Spoke** behind NAT and a public Linux
 server is the **Hub**.
 
+For a separate management IP alongside one or more exported LANs, use the
+[routed inventory](../docs-site/en/src/configuration/routed-sites.md) and
+[RouterOS multi-LAN example](../docs-site/en/src/operations/routeros.md#multiple-lans-behind-the-container).
+The original single-prefix procedure follows.
+
 RouterOS Container is not the same as a normal Linux host:
 
 - RouterOS manages the container's Ethernet side through a `veth`.

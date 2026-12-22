@@ -9,13 +9,19 @@ const Allocator = std.mem.Allocator;
 const config = bt.config;
 const StateFile = ".provisioning.json";
 const LockFile = ".provisioning.lock";
-const MAX_INPUT = 64 * 1024;
+const MAX_INPUT = config.MAX_INPUT;
 const first_spoke = 2; // hub id = 1; host offset 1 is reserved
 const private_file = Io.File.Permissions.fromMode(0o600);
 const private_dir = Io.Dir.Permissions.fromMode(0o700);
 
 const Seed = struct { name: []const u8, endpoint: []const u8 };
+const Networks = []const []const u8;
+const Routing = struct {
+    exports: std.json.ArrayHashMap(Networks),
+    lan_groups: []const []const []const u8,
+};
 const Inventory = struct {
+    routing: ?Routing = null,
     hub: []const u8,
     subnet: []const u8,
     spokes: []const []const u8,
@@ -35,6 +41,7 @@ const State = struct {
 };
 
 const NodePeer = struct {
+    lan_sources: ?Networks = null,
     id: u16,
     name: []const u8,
     endpoint: ?[]const u8 = null,
@@ -42,6 +49,9 @@ const NodePeer = struct {
     psk: []const u8,
 };
 const Node = struct {
+    lan_groups: ?[]const []const u32 = null,
+    local_routes: ?Networks = null,
+    remote_routes: ?Networks = null,
     role: config.Role,
     local_id: u16,
     virtual_subnet: []const u8,
@@ -71,17 +81,6 @@ fn validName(name: []const u8) bool {
     return true;
 }
 
-fn privatePrefix(net: config.Cidr) bool {
-    for ([_]config.Cidr{
-        .{ .network = 0x0a000000, .prefix = 8 },
-        .{ .network = 0xac100000, .prefix = 12 },
-        .{ .network = 0xc0a80000, .prefix = 16 },
-    }) |pool| {
-        if (net.prefix >= pool.prefix and pool.contains(net.network)) return true;
-    }
-    return false;
-}
-
 fn parseSeed(text: []const u8, overlay: config.Cidr) !bt.sys.sockaddr.in {
     const ep = try config.parseEndpoint(text);
     const ip = std.mem.bigToNative(u32, ep.addr);
@@ -106,7 +105,7 @@ fn validateInventory(a: Allocator, inv: Inventory) !Topology {
         if (findName(inv.spokes[0..i], name) != null) return error.DuplicateSpokeName;
     }
     const subnet = try config.parseCidr(inv.subnet);
-    if (!privatePrefix(subnet) or (subnet.network & subnet.mask()) != subnet.network) return error.InvalidManagementSubnet;
+    if (!config.privatePrefix(subnet) or (subnet.network & subnet.mask()) != subnet.network) return error.InvalidManagementSubnet;
     // Last assignable offset is host_mask - 1; require space for all spokes.
     const host_mask = ~subnet.mask();
     if (n + 1 >= host_mask) return error.ManagementSubnetTooSmall;
@@ -192,9 +191,12 @@ fn newKey(io: Io, a: Allocator) ![]const u8 {
 }
 
 fn checkConfig(a: Allocator, doc: []const u8, t: Topology) !config.Config {
+    if (doc.len >= MAX_INPUT) return error.ConfigTooLarge; // writePrivate appends LF
     const parsed = try config.Config.fromJson(a, doc);
     try parsed.validate(t.underlay_subnets);
     _ = try bt.peer.PeerRegistry.fromConfig(parsed, bt.protocol_vectors.MIN_EPOCH);
+    var buf: [config.MAX_INITIAL]bt.policy.PolicyEntry = undefined;
+    _ = try bt.policy.deriveInitialPolicy(parsed, &buf);
     return parsed;
 }
 
@@ -210,6 +212,14 @@ fn writePrivate(io: Io, dir: Io.Dir, filename: []const u8, bytes: []const u8) !v
     if (!std.mem.endsWith(u8, bytes, "\n")) try file.file.writeStreamingAll(io, "\n");
     try file.file.sync(io);
     try file.replace(io);
+}
+
+fn needsUpdate(io: Io, a: Allocator, dir: Io.Dir, name: []const u8, doc: []const u8) !bool {
+    const prior = readContents(io, a, dir, name, true) catch |err| switch (err) {
+        error.FileNotFound => return true,
+        else => return err,
+    };
+    return !std.mem.eql(u8, std.mem.trimEnd(u8, prior, "\n"), doc);
 }
 
 fn syncDirectory(dir: Io.Dir) !void {
@@ -241,6 +251,44 @@ fn lockOutput(io: Io, dir: Io.Dir) !Io.File {
         },
         else => return err,
     };
+}
+
+fn resolveRouting(a: Allocator, routing: Routing, links: []const Link, peers: []NodePeer) ![]const []const u32 {
+    var it = routing.exports.map.iterator();
+    while (it.next()) |kv| {
+        const i = findLink(links, kv.key_ptr.*) orelse return error.UnknownSpoke;
+        if (kv.value_ptr.len == 0) return error.EmptyExport;
+        peers[i].lan_sources = kv.value_ptr.*;
+    }
+    const groups = try a.alloc([]const u32, routing.lan_groups.len);
+    for (routing.lan_groups, groups) |names, *out| {
+        const ids = try a.alloc(u32, names.len);
+        for (names, ids) |name, *id| {
+            const i = findLink(links, name) orelse return error.UnknownSpoke;
+            id.* = peers[i].id;
+        }
+        out.* = ids;
+    }
+    return groups;
+}
+
+/// Read the hub's validated membership bits in stable allocation order.
+/// A spoke in two groups never imports the neighbors of a neighbor.
+fn siteRoutes(a: Allocator, hub: *const config.Config, peers: []const NodePeer, i: usize, node: *Node, upstream: *NodePeer) !void {
+    const own = peers[i].lan_sources orelse &.{};
+    var remote: std.ArrayList([]const u8) = .empty;
+    try remote.append(a, node.virtual_subnet);
+    for (peers, 0..) |p, j| {
+        if (hub.lans.groups[i].isSet(j)) try remote.appendSlice(a, p.lan_sources orelse &.{});
+    }
+    if (own.len == 0 and remote.items.len == 1) return;
+    const local = try a.alloc([]const u8, own.len + 1);
+    local[0] = peers[i].allowed_src;
+    @memcpy(local[1..], own);
+    node.role = .routed_spoke;
+    node.local_routes = local;
+    node.remote_routes = remote.items;
+    upstream.lan_sources = remote.items[1..];
 }
 
 pub fn generate(io: Io, gpa: Allocator, parent: Io.Dir, path: []const u8, text: []const u8, rotate: ?[]const u8) !usize {
@@ -285,8 +333,10 @@ pub fn generate(io: Io, gpa: Allocator, parent: Io.Dir, path: []const u8, text: 
             .psk = link.psk,
         };
     }
+    const groups = if (inv.routing) |r| try resolveRouting(a, r, links, peers) else null;
     const hub_doc = try std.json.Stringify.valueAlloc(a, Node{
-        .role = .hub,
+        .role = if (groups != null) .routed_hub else .hub,
+        .lan_groups = groups,
         .local_id = 1,
         .virtual_subnet = subnet,
         .local_tun_mtu = topo.mtu,
@@ -297,15 +347,18 @@ pub fn generate(io: Io, gpa: Allocator, parent: Io.Dir, path: []const u8, text: 
     const spokes = try a.alloc([]const u8, links.len);
     const filenames = try a.alloc([]const u8, links.len);
     for (peers, spokes, filenames, 0..) |p, *doc, *filename, i| {
-        doc.* = try std.json.Stringify.valueAlloc(a, Node{
+        var upstream = [_]NodePeer{.{ .id = 1, .name = "hub", .endpoint = inv.hub, .allowed_src = subnet, .psk = p.psk }};
+        var node = Node{
             .role = .spoke,
             .local_id = p.id,
             .virtual_subnet = subnet,
             .local_tun_ip = p.allowed_src,
             .local_tun_mtu = topo.mtu,
             .listen_port = topo.port,
-            .peers = &.{.{ .id = 1, .name = "hub", .endpoint = inv.hub, .allowed_src = subnet, .psk = p.psk }},
-        }, json_options);
+            .peers = &upstream,
+        };
+        if (groups != null) try siteRoutes(a, &parsed_hub, peers, i, &node, &upstream[0]);
+        doc.* = try std.json.Stringify.valueAlloc(a, node, json_options);
         const spoke = try checkConfig(a, doc.*, topo);
         const hub_link = parsed_hub.peers[i];
         if (spoke.local_id != hub_link.id or spoke.peers[0].id != parsed_hub.local_id or
@@ -317,10 +370,23 @@ pub fn generate(io: Io, gpa: Allocator, parent: Io.Dir, path: []const u8, text: 
     // Validate the entire set BEFORE replacing any config. Write state first;
     // if later output I/O fails, a plain rerun uses the same keys to converge.
     const state_doc = try std.json.Stringify.valueAlloc(a, State{ .subnet = subnet, .links = links }, json_options);
-    try writePrivate(io, dir, StateFile, state_doc);
+    if (state_doc.len >= MAX_INPUT) return error.StateTooLarge;
+    // Preflight every destination before committing. Report only filenames;
+    // rerunning after an interrupted write repairs just the missing changes.
+    const changes = try a.alloc(bool, filenames.len);
+    for (filenames, spokes, changes) |file, doc, *changed| changed.* = try needsUpdate(io, a, dir, file, doc);
+    const update_hub = try needsUpdate(io, a, dir, "hub.json", hub_doc);
+    if (try needsUpdate(io, a, dir, StateFile, state_doc)) try writePrivate(io, dir, StateFile, state_doc);
     try syncDirectory(dir);
-    for (filenames, spokes) |filename, doc| try writePrivate(io, dir, filename, doc);
-    try writePrivate(io, dir, "hub.json", hub_doc);
+    for (filenames, spokes, changes) |filename, doc, changed| {
+        if (!changed) continue;
+        try writePrivate(io, dir, filename, doc);
+        if (!@import("builtin").is_test) std.debug.print("updated {s}\n", .{filename});
+    }
+    if (update_hub) {
+        try writePrivate(io, dir, "hub.json", hub_doc);
+        if (!@import("builtin").is_test) std.debug.print("updated hub.json\n", .{});
+    }
     try syncDirectory(dir);
     return links.len;
 }
@@ -328,6 +394,51 @@ pub fn generate(io: Io, gpa: Allocator, parent: Io.Dir, path: []const u8, text: 
 const fixture =
     \\{"hub":"203.0.113.10:18020","subnet":"10.70.0.0/24","spokes":["noc","branch-01"]}
 ;
+
+test "routed inventory preserves management links, explicit imports and legacy spoke" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    _ = try generate(io, a, tmp.dir, "mesh", fixture, null);
+    const dir = try tmp.dir.openDir(io, "mesh", .{});
+    defer dir.close(io);
+    const original = try readConfigForTest(dir, "hub.json");
+    const input =
+        \\{"hub":"203.0.113.10:18020","subnet":"10.70.0.0/24","spokes":["other","branch-01","noc","legacy"],
+        \\"routing":{"exports":{"branch-01":["192.168.1.0/24","172.18.0.0/16"],"other":["192.168.2.0/24"]},
+        \\"lan_groups":[["noc","branch-01"],["noc","other"]]}}
+    ;
+    _ = try generate(io, a, tmp.dir, "mesh", input, null);
+    const hub = try readConfigForTest(dir, "hub.json");
+    try std.testing.expectEqualSlices(u8, &original.peers[1].psk, &hub.peers[1].psk);
+    var entries: [10]bt.policy.PolicyEntry = undefined;
+    const routes = try bt.policy.deriveInitialPolicy(hub, &entries);
+    try std.testing.expectEqual(7, routes.len);
+    const noc = try readConfigForTest(dir, "spoke-noc.json");
+    try std.testing.expectEqual(4, noc.remote_route_count);
+    const branch = try readConfigForTest(dir, "spoke-branch-01.json");
+    try std.testing.expectEqual(3, branch.local_route_count);
+    try std.testing.expectEqual(1, branch.remote_route_count);
+    const legacy = try readConfigForTest(dir, "spoke-legacy.json");
+    try std.testing.expectEqual(config.Role.spoke, legacy.role);
+    var registry = try bt.peer.PeerRegistry.fromConfig(hub, bt.protocol_vectors.MIN_EPOCH);
+    const n = registry.findById(2).?;
+    const b = registry.findById(3).?;
+    const o = registry.findById(4).?;
+    try std.testing.expect(registry.owns(b, 0xac120001));
+    try std.testing.expect(!registry.owns(o, 0xac120001));
+    try std.testing.expect(registry.permitsRelay(n, b, n.allowed_src.network, 0xac120001));
+    try std.testing.expect(!registry.permitsRelay(n, o, n.allowed_src.network, 0xac120001));
+    try std.testing.expect(!registry.permitsRelay(o, b, o.allowed_src.network, 0xac120001));
+    try std.testing.expect(!registry.permitsRelay(b, o, 0xac120001, o.allowed_src.network));
+    try std.testing.expect(registry.permitsRelay(b, o, b.allowed_src.network, o.allowed_src.network));
+    var buf: [bt.netplan.MAX_PLAN]u8 = undefined;
+    const plan = try bt.netplan.render(&buf, noc, "snr0", 1500, .iproute2);
+    try std.testing.expect(std.mem.indexOf(u8, plan, "ip route add 172.18.0.0/16 dev snr0") != null);
+    const relay = try bt.netplan.render(&buf, hub, "snr0", 1500, .iproute2);
+    try std.testing.expect(std.mem.indexOf(u8, relay, "ip route add") == null);
+}
 
 fn readConfigForTest(dir: Io.Dir, filename: []const u8) !config.Config {
     const a = std.testing.allocator;

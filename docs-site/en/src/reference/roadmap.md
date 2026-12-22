@@ -26,6 +26,15 @@ node configs and lets a hub learn preconfigured peers without endpoint seeds.
 See [rolling upgrade](../operations/upgrade.md#rolling-upgrade-from-090) for the
 configuration boundary and rollback. v2 recovery modes remain unapproved.
 
+## 0.11.0 — more spokes and routed IPv4 sites
+
+The [routed sites plan](https://github.com/jamiesun/subnetra/blob/main/docs/routed-sites-plan.md)
+keeps wire v1 and the existing management profile. The [routed inventory](../configuration/routed-sites.md)
+adds explicit LAN groups and up to 128 exports, with at most eight per site.
+The Linux `hub128` build profile supports 128 spokes. The default remains 32.
+The 128-site tests use isolated Linux namespaces. Physical gateway and WAN
+canaries remain deployment checks.
+
 ## v2 — reserved interface points only
 
 The PRD reserves two **in-house** egress modes for lossy/long-haul leased lines.
@@ -113,19 +122,17 @@ and by the release gate (where a SKIP is a hard failure).
 |---|---|---|---|---|---|---|
 | Encrypted L3 data plane (spoke → hub relay → spoke) | High | ✅ end-to-end ping delivery across the 3-node star | ✅ delivery under 10% underlay loss + 20 ms delay (netem) | n/a (no roles on the data path) | ✅ clean delivery resumes after the impairment is removed | `test/integration/run.sh` |
 | Transport security (per-link keys, anti-replay, silent-drop stealth) | High | ✅ on-wire encryption proven by capture (plaintext marker absent on underlay) | ✅ junk + forged datagrams: zero replies on the wire, daemon survives | n/a | n/a — the verdict path is read-only (drop); nothing to roll back | `test/integration/run.sh` (active-probe), `src/crypto.zig`, `src/protocol_vectors.zig` + `tests/protocol-vectors.json` |
-| Policy engine & zero-downtime route updates (RCU) | High (mutates live routing state) | ✅ rule injected mid-stream, 20/20 pings delivered | ✅ malformed control datagram is rejected | Partial — `0600` socket binding asserted (`src/uds.zig`, #37); a second-principal **denial** E2E is a `❌ gap` | ✅ a rejected update leaves the active tree unchanged and serving | `test/integration/run.sh` (RCU assertion), `src/uds.zig`, `src/policy.zig` |
+| Policy engine & zero-downtime route updates (RCU) | High (mutates live routing state) | ✅ rule injected mid-stream, 20/20 pings delivered | ✅ malformed control datagram is rejected | ✅ owner access and non-owner denial on the same live socket | ✅ a rejected update leaves the active tree unchanged and serving | `test/integration/run.sh`, `test/integration/sites.py`, `src/uds.zig`, `src/policy.zig` |
+| 128-spoke Linux hub | High | ✅ 128 round trips with mixed versions and after hub restart | ✅ 129th spoke rejected with original files intact | ✅ control socket owner vs other uid | ✅ all endpoints relearned, original configurations restored | [`test/integration/sites.py`](https://github.com/jamiesun/subnetra/blob/main/test/integration/sites.py), `test/integration/sites.sh` |
+| Routed IPv4 sites | High | ✅ NOC reaches both LANs; LAN hosts exchange TCP with original addresses | ✅ denied site pair, overlapping networks and capacity overflow; old binaries reject new roles | ✅ explicit member vs unrelated peer | ✅ grant, revoke on hub with old spoke routes still in place, restore management files | `test/integration/sites.py`, `tools/provision.zig`, `src/config.zig` |
 | Declarative config & role derivation (hub/spoke, `--check`) | Medium | ✅ role-only 3-node E2E with zero runtime policy commands (#21) | ✅ invalid configs rejected: MTU range, missing/duplicate PSK, subnet overlap, bad role shapes | n/a | n/a — validation is read-only; the daemon refuses to start | `test/integration/run.sh` (role-config), `src/config.zig` |
 | Offline inventory provisioning | High (writes node configs and private keys) | ✅ one inventory provisions an actual hub and two reachable management spokes without modifying default routes | ✅ duplicate site input is rejected; existing files remain byte-identical | ✅ owner renders and reads; a different uid cannot read or overwrite the private output | ✅ owner re-renders after rejection, with unchanged IDs, IPs and keys | [`test/integration/management.sh`](https://github.com/jamiesun/subnetra/blob/main/test/integration/management.sh), `tools/provision.zig` |
 | NAT traversal (receive-first peers, keepalive and endpoint roaming) | High | ✅ hub learns an endpointless branch through real source NAT and relays in both directions | ✅ pending peer receives no traffic; spoofed source and malformed keepalive do not move the return path | n/a | ✅ NAT remap, link recovery and one-sided restart resume traffic; an idle spoke relearns via keepalive | [`test/integration/management.sh`](https://github.com/jamiesun/subnetra/blob/main/test/integration/management.sh), `test/integration/run.sh`, `src/reactor.zig` |
-| Observability (status text/JSON, drop taxonomy, Prometheus exporter) | Medium | ✅ counters move for real events (`tun:no_route`, `udp:unknown_peer`, `udp:auth_or_invalid`); JSON schema versioned, secrets never serialized | ✅ `status` replies `unavailable` before bind; client reports absent daemon / timeout | Partial — same UDS `0600` note as above | n/a — read-only | `test/integration/run.sh`, `src/uds.zig`, `src/stats.zig`; `❌ gap` — `deploy/subnetra-textfile-exporter.sh` has no automated test |
+| Observability (status text/JSON, drop taxonomy, Prometheus exporter) | Medium | ✅ counters move for real events; additive LAN sources preserve metrics labels | ✅ absent daemon / timeout, empty status emits down | ✅ socket owner vs other uid | n/a — read-only | `test/integration/run.sh`, `test/integration/sites.py`, `test/integration/exporter.sh`, `src/uds.zig` |
 | Packaging & delivery (static ≤ 512 KB binary, container, OpenWrt / RouterOS / macOS) | Medium | ✅ static + size gates on native and foreign arch; OpenWrt procd smoke under qemu (nightly) | ✅ release gate turns any SKIP into a hard failure | n/a | n/a — build artifacts, no runtime state | `test/integration/run.sh`, `test/openwrt/run.sh`, `.github/workflows/release.yml`; macOS spoke: manual runbook `docs/macos-spoke-acceptance.md`; `❌ gap` — `deploy/routeros/` scripts verified manually only |
 
 **Minimum expectation for each open gap:**
 
-- *Control-socket second-principal denial:* an E2E step proving a non-owner uid
-  gets `EACCES` on the live control socket (owner vs. non-owner = the two roles).
-- *Textfile exporter:* a shell-level test that feeds a canned `status --json`
-  and asserts the emitted metric lines.
 - *RouterOS scripts:* a scripted smoke, or a recorded manual acceptance per
   release, for the `deploy/routeros/` bring-up/teardown.
 

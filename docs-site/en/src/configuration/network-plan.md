@@ -24,6 +24,9 @@ backend is selected at comptime, so the plan matches your platform:
 
 ## What it emits
 
+For [routed sites](routed-sites.md), `routed_spoke` uses `remote_routes` and
+`routed_hub` emits no host routes. The following describes the legacy roles.
+
 For the loaded config the Linux plan emits:
 
 - `ip link set <tun> mtu <local_tun_mtu> up`

@@ -337,8 +337,10 @@ On a received UDP datagram from source endpoint `S`:
    grants no authority to treat a nonempty data packet as a keepalive: the fixed
    keepalive length was validated at step 2.
 7. **Inner source check.** The decrypted IPv4 packet's **source address MUST**
-   fall within `P`'s `allowed_src` prefix. Otherwise **drop silently** (defeats
-   inner-source spoofing by an authenticated peer).
+   fall within a prefix assigned to `P`. For a legacy configuration the sole
+   binding is `allowed_src`. The opt-in routed configuration also binds the
+   exact additional prefixes in `P.lan_sources`. Otherwise **drop silently**.
+   Prefix assignments are local configuration and never carried on the wire.
 8. **Endpoint learning (roaming).** The datagram has now fully authenticated
    (steps 4–6) **and** passed the inner-source check (step 7), so it is genuinely
    `P`. The receiver **MAY** record `S` as `P`'s current endpoint so that replies
@@ -349,7 +351,8 @@ On a received UDP datagram from source endpoint `S`:
    state only; a hub without a configured seed waits instead of queuing traffic.
 9. **Route.** Look up the inner destination. Deliver to the local node, or (hub
    only) relay to another peer. A hub **MUST NOT** reflect a packet back to its
-   source peer.
+   source peer. A routed hub additionally checks destination ownership and
+   requires a shared LAN group whenever either address belongs to a site LAN.
 
 The order of steps 3–5 (authenticate **before** mutating any receive state) and
 of step 8 (learn the endpoint **only after** steps 4–7) is **normative** and

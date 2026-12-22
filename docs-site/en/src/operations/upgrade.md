@@ -48,6 +48,16 @@ receive-first hub, restore its explicit-endpoint config along with the old binar
 also render explicit seeds with `legacy_endpoints`; see
 [Management Network Inventory](../configuration/management-inventory.md).
 
+## Adding routed sites to a management deployment
+
+Keep the existing files for the initial binary rollout. Replace the CLI before
+expanding past 32 peers. Only enable [routed roles](../configuration/routed-sites.md)
+after upgrading the hub and each LAN participant. Use the target executable's
+`--check` on each file: both 0.9.0 and 0.10.0 reject the routed roles, even
+though they can still exchange v1 packets. Groups are enforced by the hub.
+Withdraw access there before removing routes on a spoke. Restore matching
+node files, address plans and extra rules with the previous binaries on rollback.
+
 ## Key rotation runbook
 
 PSKs are per link. To rotate one link's key without a flag day, exploit that each

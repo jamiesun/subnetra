@@ -82,7 +82,8 @@ policy add --src <CIDR> --dst <CIDR> --action drop
 ```
 
 - `--src`, `--dst` — required. Host-order IPv4 CIDR, e.g. `10.0.0.0/24`,
-  `192.168.1.5/32`.
+  `192.168.1.5/32`. Only the destination participates in longest-prefix matching.
+  `--src` is preserved for serialization. Live policy cannot grant LAN membership.
 - `--action` — `forward` or `drop`. **Defaults to `drop`** if omitted.
 - `--target` — required for `forward`: the destination **peer id** (the `id` of a
   configured peer). Ignored for `drop`.
@@ -156,7 +157,8 @@ Reply mechanics:
 - Each reply is a **single datagram**. Size your receive buffer to hold a full
   policy dump: the worst case is `MAX_POLICY_ENTRIES × 112` bytes (≈ **30 KB**
   with the default build of `MAX_PEERS = 32`). A **64 KiB** receive buffer never
-  truncates.
+  truncates on supported Linux builds. Older bundled clients use build-specific
+  buffers (30,464 bytes for 32 peers); upgrade the CLI before expanding a hub.
 - Apply a timeout. The bundled CLI waits **2000 ms**; a missing reply means the
   daemon is down, the command was malformed, or the client never bound a return
   address.
@@ -218,6 +220,8 @@ Key ordering is fixed by the serializer (the order shown above). Notes:
   traffic flow plus the per-reason drop taxonomy), so a scrape never misses a
   field. See [observability docs](../docs-site/en/src/operations/observability.md)
   for the meaning of each drop reason.
+- `allowed_src` remains a string. For routed peers with additional bindings,
+  `lan_sources` is an array of CIDR strings. The peer appears exactly once.
 - Secrets are never present anywhere in this object.
 
 ---

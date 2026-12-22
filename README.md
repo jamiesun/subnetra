@@ -64,6 +64,12 @@ install, no kernel modules, no daemon zoo.
 
 ## 🚀 Quick start
 
+For a larger network or multiple LANs behind a gateway, see
+[Routed IPv4 sites](docs-site/en/src/configuration/routed-sites.md). The Linux
+`hub128` bundle supports 128 spokes, up to eight LANs per site and 128 exports
+in total. The default build retains 32 peer slots. Routed roles require upgraded
+participants; management-only spokes can keep their existing configurations.
+
 For a new management network on a build that supports receive-first peers, use
 [one offline inventory](docs-site/en/src/configuration/management-inventory.md) to
 create a hub and named spokes without copying keys between configs. The manual

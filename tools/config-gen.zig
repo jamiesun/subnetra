@@ -25,7 +25,8 @@ const USAGE =
     \\
     \\Inventory mode renders hub.json and spoke-NAME.json in a private directory.
     \\The inventory supplies hub (IPv4:port), subnet (private IPv4 CIDR), and
-    \\spokes (list of names). Keep the private provisioning state to preserve
+    \\spokes (list of names) and optional routing (exports and lan_groups).
+    \\Keep the private provisioning state to preserve
     \\assignments and keys. --rotate changes only the named existing link's PSK.
     \\
     \\Legacy scaffold: writes REPLACE_* placeholders and new PSKs on each run.
@@ -155,7 +156,7 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("config-gen: inventory provisioning failed: {s}\n", .{@errorName(err)});
             return err;
         };
-        std.debug.print("config-gen: validated and wrote hub.json + {d} spoke file(s) to {s}\n", .{ count, dir });
+        std.debug.print("config-gen: validated hub.json + {d} spoke file(s) in {s}\n", .{ count, dir });
         return;
     }
     if (hasFlag(args, "--rotate")) return error.RotationNeedsInventory;

@@ -89,6 +89,10 @@ subnetra status --json | jq .
 - `counters` carries **every** counter from the human view, so a scrape never misses
   a field.
 - Pin `schema_version` in your monitor; it increments only on a breaking change.
+- [Routed sites](../configuration/routed-sites.md) keep `allowed_src` as the
+  primary CIDR string and add `lan_sources` when extra prefixes exist. Metrics
+  keep a single label set per peer. Watch `drop_udp_spoof` for invalid sources
+  and `drop_udp_drop_rule` for group denials, ownership conflicts or policy drops.
 
 ## Prometheus textfile exporter
 

@@ -28,6 +28,7 @@ pub const MAX_PEERS = config.MAX_PEERS;
 pub const LOCAL_TARGET: u32 = 0;
 
 pub const Peer = struct {
+    slot: usize = 0,
     id: u32,
     /// Configured or learned return address. null means a hub peer is waiting
     /// for its first valid packet, not a matchable placeholder sockaddr.
@@ -119,10 +120,27 @@ pub fn bootEpoch() RegistryError!u64 {
 /// Fixed-capacity peer table. Pointers returned by `add`/`findById`/`findByAddr`
 /// are stable for the lifetime of the registry (the backing array never moves).
 pub const PeerRegistry = struct {
+    role: config.Role = .manual,
+    lans: config.Lans = .{},
     peers: [MAX_PEERS]Peer = undefined,
+    // One-based slots keep these indexes valid when the registry is moved.
+    // IDs are immutable. Endpoint hints may collide or become stale on roaming.
+    ids: [MAX_PEERS * 2]u8 = @splat(0),
+    hints: [MAX_PEERS * 2]u8 = @splat(0),
     len: usize = 0,
-    /// This node's own mesh id (the "to"/"from" anchor for key derivation).
     local_id: u32,
+
+    pub fn owns(self: *const PeerRegistry, p: *const Peer, ip: u32) bool {
+        return p.allowed_src.contains(ip) or self.lans.contains(p.slot, ip);
+    }
+
+    /// The mutable policy may narrow reachability, never transfer ownership.
+    pub fn permitsRelay(self: *const PeerRegistry, from: *const Peer, to: *const Peer, src: u32, dst: u32) bool {
+        if (self.role != .routed_hub) return true;
+        if (!self.owns(to, dst)) return false;
+        if (src == from.allowed_src.network and dst == to.allowed_src.network) return true;
+        return self.lans.groups[from.slot].isSet(to.slot);
+    }
 
     pub fn init(local_id: u32) PeerRegistry {
         return .{ .local_id = local_id };
@@ -144,7 +162,8 @@ pub const PeerRegistry = struct {
         // Both ids ride the 16-bit on-wire key_id selector (issue #34).
         if (id > MAX_MESH_ID or self.local_id > MAX_MESH_ID) return error.PeerIdOutOfRange;
         if (self.len >= MAX_PEERS) return error.TooManyPeers;
-        if (self.findById(id) != null) return error.DuplicateId;
+        const pos = self.idPosition(id);
+        if (self.ids[pos] != 0) return error.DuplicateId;
         if (endpoint) |ep| {
             if (self.findByAddr(ep.addr, ep.port) != null) return error.DuplicateEndpoint;
         }
@@ -155,6 +174,7 @@ pub const PeerRegistry = struct {
         const rx_link = crypto.deriveLinkKey(psk, id, self.local_id);
         const p = &self.peers[self.len];
         p.* = .{
+            .slot = self.len,
             .id = id,
             .endpoint = endpoint,
             .allowed_src = allowed_src,
@@ -162,20 +182,51 @@ pub const PeerRegistry = struct {
             .rx = crypto.RxSession.init(rx_link),
         };
         self.len += 1;
+        self.ids[pos] = @intCast(self.len);
+        if (endpoint) |ep| self.hints[hintIndex(ep.addr, ep.port)] = @intCast(self.len);
         return p;
     }
 
-    pub fn findById(self: *PeerRegistry, id: u32) ?*Peer {
-        var i: usize = 0;
-        while (i < self.len) : (i += 1) {
-            if (self.peers[i].id == id) return &self.peers[i];
+    // Append-only and at most half full, so every probe terminates.
+    fn idPosition(self: *const PeerRegistry, id: u32) usize {
+        var pos: usize = id % self.ids.len;
+        while (self.ids[pos] != 0 and self.peers[self.ids[pos] - 1].id != id) {
+            pos = (pos + 1) % self.ids.len;
         }
-        return null;
+        return pos;
+    }
+
+    pub fn findById(self: *PeerRegistry, id: u32) ?*Peer {
+        const slot = self.ids[self.idPosition(id)];
+        return if (slot == 0) null else &self.peers[slot - 1];
+    }
+
+    fn hintIndex(addr: u32, port: u16) usize {
+        const hash = std.mem.bigToNative(u32, addr) ^ std.mem.bigToNative(u16, port);
+        return hash % (MAX_PEERS * 2);
+    }
+
+    pub fn learnEndpoint(self: *PeerRegistry, p: *Peer, ep: sys.sockaddr.in) void {
+        p.endpoint = ep;
+        // Preserve the first-slot hint when two learned endpoints coincide.
+        const first = self.scanAddr(ep.addr, ep.port).?;
+        self.hints[hintIndex(ep.addr, ep.port)] = @intCast(first.slot + 1);
     }
 
     /// Look up a known UDP endpoint (network byte order). Used to reject
     /// duplicate seeds and as a masked-header key-trial hint, not for auth.
     pub fn findByAddr(self: *PeerRegistry, addr: u32, port: u16) ?*Peer {
+        const slot = self.hints[hintIndex(addr, port)];
+        if (slot != 0) {
+            const p = &self.peers[slot - 1];
+            if (p.endpoint) |ep| {
+                if (ep.addr == addr and ep.port == port) return p;
+            }
+        }
+        return self.scanAddr(addr, port);
+    }
+
+    fn scanAddr(self: *PeerRegistry, addr: u32, port: u16) ?*Peer {
         var i: usize = 0;
         while (i < self.len) : (i += 1) {
             const ep = self.peers[i].endpoint orelse continue;
@@ -193,6 +244,8 @@ pub const PeerRegistry = struct {
     pub fn fromConfig(cfg: config.Config, boot_epoch: u64) RegistryError!PeerRegistry {
         if (cfg.peer_count > 0 and cfg.local_id == LOCAL_TARGET) return error.MissingLocalId;
         var reg = PeerRegistry.init(cfg.local_id);
+        reg.role = cfg.role;
+        reg.lans = cfg.lans;
         var i: usize = 0;
         while (i < cfg.peer_count) : (i += 1) {
             const spec = cfg.peers[i];
@@ -208,6 +261,23 @@ pub const PeerRegistry = struct {
 
 fn testEndpoint(comptime text: []const u8) sys.sockaddr.in {
     return config.parseEndpoint(text) catch unreachable;
+}
+
+test "slot indexes preserve collisions and shared transient endpoints" {
+    var reg = PeerRegistry.init(1);
+    const a = testEndpoint("10.0.0.2:2000");
+    const b = testEndpoint("10.0.0.3:2001");
+    const any = try config.parseCidr("0.0.0.0/0");
+    const one = try reg.add(@splat(1), 2, a, any, MIN_BOOT_EPOCH_NS);
+    const two = try reg.add(@splat(2), 2 + MAX_PEERS * 2, b, any, MIN_BOOT_EPOCH_NS);
+    try std.testing.expectEqual(one, reg.findById(one.id).?);
+    try std.testing.expectEqual(two, reg.findById(two.id).?);
+    try std.testing.expectEqual(one, reg.findByAddr(a.addr, a.port).?);
+    reg.learnEndpoint(one, b);
+    try std.testing.expectEqual(one, reg.findByAddr(b.addr, b.port).?);
+    try std.testing.expect(reg.findByAddr(a.addr, a.port) == null);
+    reg.learnEndpoint(one, a);
+    try std.testing.expectEqual(two, reg.findByAddr(b.addr, b.port).?);
 }
 
 test "registry: add, lookup, and directional keys agree across the link" {

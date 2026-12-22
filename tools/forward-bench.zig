@@ -152,6 +152,39 @@ fn buildWideRegistry(reg: *peer.PeerRegistry, psk: crypto.Key, npeers: usize) !v
     }
 }
 
+/// Exercise both management and LAN destinations across the whole table.
+/// No sockets or codec work in this measurement.
+fn benchRoutes(io: std.Io, reg: *peer.PeerRegistry, iters: usize) !void {
+    if (reg.len < 2) return;
+    var cfg = config.Config.default();
+    cfg.role = .routed_hub;
+    cfg.peer_count = reg.len;
+    for (reg.peers[0..reg.len], 0..) |p, i| {
+        cfg.peers[i] = .{ .id = p.id, .allowed_src = p.allowed_src, .endpoint = p.endpoint };
+        cfg.lans.pool[i] = .{ .network = 0xac10_0000 + (@as(u32, @intCast(i)) << 8), .prefix = 24 };
+        cfg.lans.ends[i + 1] = @intCast(i + 1);
+        cfg.lans.groups[i].set((i + 1) % reg.len);
+    }
+    reg.role = cfg.role;
+    reg.lans = cfg.lans;
+    var entries: [config.MAX_INITIAL]policy.PolicyEntry = undefined;
+    var order: [config.MAX_INITIAL]u16 = undefined;
+    const tree = policy.PolicyTree.bootstrap(try policy.deriveInitialPolicy(cfg, &entries), &order);
+    const start = nowNs(io);
+    for (0..iters) |i| {
+        const slot = (i / 2) % reg.len;
+        const from = &reg.peers[slot];
+        const next = (slot + 1) % reg.len;
+        const dst = if (i % 2 == 0) reg.peers[next].allowed_src.network else reg.lans.pool[next].network + 1;
+        const entry = tree.match(dst) orelse return error.RouteMismatch;
+        const to = reg.findById(entry.target) orelse return error.RouteMismatch;
+        if (to.slot != next or !reg.permitsRelay(from, to, from.allowed_src.network, dst)) return error.RouteMismatch;
+    }
+    const elapsed = nowNs(io) - start;
+    var buf: [128]u8 = undefined;
+    writeOut(io, try std.fmt.bufPrint(&buf, "mixed route + ID + grant: {d} peers, {d} routes, {d:.1} ns/op\n", .{ reg.len, tree.entries.len, @as(f64, @floatFromInt(elapsed)) / @as(f64, @floatFromInt(iters)) }));
+}
+
 /// Exercise one budgeted fallback scan, with no known source-address hint.
 fn selectTrial(reg: *peer.PeerRegistry, wire: []u8) ?*peer.Peer {
     var scans_left: u32 = 1;
@@ -425,6 +458,7 @@ pub fn main(init: std.process.Init) !void {
     writeOut(io, std.fmt.bufPrint(&xbuf, "  obfuscation de-mux tax: {d:.1} ns/op over cleartext select ({d:.1} -> {d:.1} ns/op across {d} peers, ~{d:.1} ns/peer of keyed Blake2b a junk datagram pays before silent drop)\n", .{
         junk_ns - off_ns, off_ns, junk_ns, npeers, per_peer,
     }) catch "");
+    try benchRoutes(io, &wide, iters);
 }
 
 /// Print "ops/sec, MB/sec, ns/op" for a measurement and return ns/op so the
