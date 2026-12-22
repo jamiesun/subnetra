@@ -4,13 +4,18 @@ set -euo pipefail
 bash test/integration/exporter.sh
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-# The preceding privileged harness can leave a root-owned checkout cache.
-export ZIG_LOCAL_CACHE_DIR="$tmp/cache"
-zig build install tool:config-gen tool:config-lint test tools-test -Dmax-peers=128 --prefix "$tmp/hub"
-zig build --prefix "$tmp/spoke"
-for cap in 32 128; do
-    zig build vectors -Dmax-peers="$cap" | cmp - tests/protocol-vectors.json
-done
+# std.testing.tmpDir uses cwd/.zig-cache/tmp even with ZIG_LOCAL_CACHE_DIR.
+# Keep the unprivileged builds independent of the earlier root-owned cache.
+mkdir "$tmp/candidate"
+cp -R build.zig build.zig.zon src tools tests config.example.json "$tmp/candidate/"
+(
+    cd "$tmp/candidate"
+    zig build install tool:config-gen tool:config-lint test tools-test -Dmax-peers=128 --prefix "$tmp/hub"
+    zig build --prefix "$tmp/spoke"
+    for cap in 32 128; do
+        zig build vectors -Dmax-peers="$cap" | cmp - tests/protocol-vectors.json
+    done
+)
 
 build_old() {
     local dest="$tmp/$1"
