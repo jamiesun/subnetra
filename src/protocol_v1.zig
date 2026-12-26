@@ -238,7 +238,7 @@ test "masked selection budgets a pending peer and uses a learned address only as
     const epoch = 1_704_067_200_000_000_000;
     const endpoint: sys.sockaddr.in = .{ .family = sys.AF.INET, .addr = 1, .port = 2 };
     var registry = peer.PeerRegistry.init(1);
-    const p = try registry.add([_]u8{0x12} ** crypto.KEY_LEN, 2, null, .{ .network = 0, .prefix = 0 }, epoch);
+    const p = try registry.add(@as([crypto.KEY_LEN]u8, @splat(0x12)), 2, null, .{ .network = 0, .prefix = 0 }, epoch);
     var tx = crypto.TxSession.init(p.rx.link_key, epoch);
     var wire: [MAX_WIRE]u8 = undefined;
     const n = encodeKeepalive(&tx, 2, &wire);
@@ -264,11 +264,11 @@ test "WireHeader is 20 bytes" {
 }
 
 test "codec: encodeEgress -> decodeIngress roundtrips the IP packet" {
-    const key: crypto.Key = [_]u8{0x11} ** crypto.KEY_LEN;
+    const key: crypto.Key = @as([crypto.KEY_LEN]u8, @splat(0x11));
     var tx = crypto.TxSession.init(key, 0x1700_0000_0000_0001);
     var rx = crypto.RxSession.init(key);
 
-    const ip_pkt = [_]u8{ 0x45, 0, 0, 28 } ++ [_]u8{0} ** 12 ++ [_]u8{ 10, 0, 0, 2 } ++ [_]u8{0} ** 8;
+    const ip_pkt = [_]u8{ 0x45, 0, 0, 28 } ++ @as([12]u8, @splat(0)) ++ [_]u8{ 10, 0, 0, 2 } ++ @as([8]u8, @splat(0));
     var wire: [MAX_WIRE]u8 = undefined;
     const wlen = encodeEgress(&tx, 2, &ip_pkt, &wire);
     try std.testing.expectEqual(HEADER_LEN + ip_pkt.len + crypto.TAG_LEN, wlen);
@@ -282,7 +282,7 @@ test "codec: encodeEgress -> decodeIngress roundtrips the IP packet" {
 }
 
 test "obfuscation: masks the header on the wire and de-masks back to a decodable datagram" {
-    const psk: crypto.Key = [_]u8{0x33} ** crypto.KEY_LEN;
+    const psk: crypto.Key = @as([crypto.KEY_LEN]u8, @splat(0x33));
     const from_id: u16 = 2;
     // Sender tx key for direction (2 -> 1) equals the receiver's rx key for the
     // same ordered pair (see crypto.deriveLinkKey / peer.add), so both ends derive
@@ -290,7 +290,7 @@ test "obfuscation: masks the header on the wire and de-masks back to a decodable
     const link = crypto.deriveLinkKey(psk, from_id, 1);
     var tx = crypto.TxSession.init(link, 0x1700_0000_0000_0001);
 
-    const ip_pkt = [_]u8{ 0x45, 0, 0, 28 } ++ [_]u8{0} ** 12 ++ [_]u8{ 10, 0, 0, 2 } ++ [_]u8{0} ** 8;
+    const ip_pkt = [_]u8{ 0x45, 0, 0, 28 } ++ @as([12]u8, @splat(0)) ++ [_]u8{ 10, 0, 0, 2 } ++ @as([8]u8, @splat(0));
     var wire: [MAX_WIRE]u8 = undefined;
     const wlen = encodeEgress(&tx, from_id, &ip_pkt, &wire);
 
@@ -320,12 +320,12 @@ test "obfuscation: masks the header on the wire and de-masks back to a decodable
 }
 
 test "obfuscation: tryDeobfuscate rejects a wrong key or a mismatched id without mutating" {
-    const psk: crypto.Key = [_]u8{0x44} ** crypto.KEY_LEN;
+    const psk: crypto.Key = @as([crypto.KEY_LEN]u8, @splat(0x44));
     const from_id: u16 = 7;
     const link = crypto.deriveLinkKey(psk, from_id, 3);
     var tx = crypto.TxSession.init(link, 0x1700_0000_0000_0009);
 
-    const ip_pkt = [_]u8{ 0x45, 0, 0, 20 } ++ [_]u8{0} ** 16;
+    const ip_pkt = [_]u8{ 0x45, 0, 0, 20 } ++ @as([16]u8, @splat(0));
     var wire: [MAX_WIRE]u8 = undefined;
     const wlen = encodeEgress(&tx, from_id, &ip_pkt, &wire);
     obfuscateHeader(link, wire[0..wlen]);
@@ -347,10 +347,10 @@ test "obfuscation: tryDeobfuscate rejects a wrong key or a mismatched id without
 }
 
 test "codec: decodeIngress drops tampered, replayed, and malformed datagrams" {
-    const key: crypto.Key = [_]u8{0x22} ** crypto.KEY_LEN;
+    const key: crypto.Key = @as([crypto.KEY_LEN]u8, @splat(0x22));
     var tx = crypto.TxSession.init(key, 0x1700_0000_0000_0001);
 
-    const ip_pkt = [_]u8{ 0x45, 0, 0, 20 } ++ [_]u8{0} ** 16;
+    const ip_pkt = [_]u8{ 0x45, 0, 0, 20 } ++ @as([16]u8, @splat(0));
     var wire: [MAX_WIRE]u8 = undefined;
     const wlen = encodeEgress(&tx, 2, &ip_pkt, &wire);
     var out: [MAX_PLAINTEXT]u8 = undefined;
@@ -387,8 +387,8 @@ test "codec: decodeIngress drops tampered, replayed, and malformed datagrams" {
 }
 
 test "codec: session epoch is forward-only (stale dropped, newer resets window)" {
-    const key: crypto.Key = [_]u8{0x33} ** crypto.KEY_LEN;
-    const ip_pkt = [_]u8{ 0x45, 0, 0, 20 } ++ [_]u8{0} ** 16;
+    const key: crypto.Key = @as([crypto.KEY_LEN]u8, @splat(0x33));
+    const ip_pkt = [_]u8{ 0x45, 0, 0, 20 } ++ @as([16]u8, @splat(0));
     var out: [MAX_PLAINTEXT]u8 = undefined;
     var rx = crypto.RxSession.init(key);
 
@@ -422,7 +422,7 @@ test "codec: session epoch is forward-only (stale dropped, newer resets window)"
 }
 
 test "keepalive: encodeKeepalive seals an empty KEEPALIVE-flagged datagram (issue #96)" {
-    const psk: crypto.Key = [_]u8{0x55} ** crypto.KEY_LEN;
+    const psk: crypto.Key = @as([crypto.KEY_LEN]u8, @splat(0x55));
     const link = crypto.deriveLinkKey(psk, 2, 1);
     var tx = crypto.TxSession.init(link, 1_700_000_000_000_000_000);
     var rx = crypto.RxSession.init(link);
@@ -450,7 +450,7 @@ fn fuzzIngressDecode(_: void, smith: *std.testing.Smith) anyerror!void {
     // A fixed receive session: the fuzzer drives the datagram bytes, not the key.
     // The decode path must never crash, read out of bounds, or report a length
     // larger than the output buffer for ANY input — well-formed or hostile.
-    const psk: crypto.Key = [_]u8{0xAB} ** crypto.KEY_LEN;
+    const psk: crypto.Key = @as([crypto.KEY_LEN]u8, @splat(0xAB));
     var rx = crypto.RxSession.init(crypto.deriveLinkKey(psk, 1, 2));
 
     var dgram: [MAX_WIRE]u8 = undefined;

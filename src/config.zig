@@ -58,7 +58,7 @@ pub const DEFAULT_LISTEN_PORTS = [_]u16{ 18020, 18023, 18026 };
 /// `DEFAULT_LISTEN_PORTS` widened to the fixed `MAX_LISTEN_PORTS` array (trailing
 /// entries zero), so it can be the comptime default of `Config.listen_ports`.
 const default_listen_ports_padded: [MAX_LISTEN_PORTS]u16 = blk: {
-    var a = [_]u16{0} ** MAX_LISTEN_PORTS;
+    var a = @as([MAX_LISTEN_PORTS]u16, @splat(0));
     for (DEFAULT_LISTEN_PORTS, 0..) |p, i| a[i] = p;
     break :blk a;
 };
@@ -218,7 +218,7 @@ pub const PeerSpec = struct {
     /// secret, so compromising one spoke's PSK cannot derive any other link's
     /// keys. Both ends of a link must configure the SAME value for that link;
     /// distinct links must use DISTINCT keys (enforced by `validate`).
-    psk: Psk = [_]u8{0} ** 32,
+    psk: Psk = @as([32]u8, @splat(0)),
     /// Optional human-readable label for this peer (observability only). Stored
     /// in a fixed-capacity buffer; `name_len == 0` means unset. METADATA ONLY:
     /// never read by the data plane and never an identity/auth/routing input.
@@ -734,7 +734,7 @@ const test_endpoint = sys.sockaddr.in{ .family = sys.AF.INET, .port = 1, .addr =
 
 test "routed configs reject incomplete and ambiguous source declarations" {
     const a = std.testing.allocator;
-    const peer = "\"peers\":[{\"id\":2,\"psk\":\"" ++ "a" ** 64 ++ "\",\"allowed_src\":\"10.0.0.2/32\",\"lan_sources\":[\"192.168.1.0/24\"]}]}";
+    const peer = "\"peers\":[{\"id\":2,\"psk\":\"" ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++ "\",\"allowed_src\":\"10.0.0.2/32\",\"lan_sources\":[\"192.168.1.0/24\"]}]}";
     const hub = "{\"role\":\"routed_hub\",\"local_id\":1,";
     try std.testing.expectError(error.InvalidRoutedConfig, Config.fromJson(a, hub ++ peer));
     try std.testing.expectError(error.UnknownField, Config.fromJson(a, hub ++ "\"unknown\":true,\"lan_groups\":[]," ++ peer));
@@ -749,7 +749,7 @@ test "validate: MTU out of range is rejected" {
     var cfg = Config.default();
     // provision a peer with a non-zero PSK so the MTU fuse is what fires
     cfg.peer_count = 1;
-    cfg.peers[0] = .{ .id = 2, .endpoint = test_endpoint, .psk = [_]u8{0x5a} ** 32 };
+    cfg.peers[0] = .{ .id = 2, .endpoint = test_endpoint, .psk = @as([32]u8, @splat(0x5a)) };
     cfg.local_tun_mtu = 9000;
     try std.testing.expectError(SanityError.MtuOutOfRange, cfg.validate(&.{}));
 
@@ -758,14 +758,14 @@ test "validate: MTU out of range is rejected" {
 }
 
 test "an endpoint may be omitted only for a preconfigured hub peer" {
-    const link = "\"peers\":[{\"id\":2,\"allowed_src\":\"10.0.0.2/32\",\"psk\":\"" ++ ("a" ** 64) ++ "\"}]";
+    const link = "\"peers\":[{\"id\":2,\"allowed_src\":\"10.0.0.2/32\",\"psk\":\"" ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++ "\"}]";
     const a = std.testing.allocator;
     const hub = try Config.fromJson(a, "{\"role\":\"hub\",\"local_id\":1," ++ link ++ "}");
     try hub.validate(&.{});
     try std.testing.expect(hub.peers[0].endpoint == null);
     try std.testing.expectError(error.InvalidEndpoint, Config.fromJson(a, "{\"role\":\"spoke\",\"local_id\":1," ++ link ++ "}"));
     try std.testing.expectError(error.InvalidEndpoint, Config.fromJson(a, "{\"local_id\":1," ++ link ++ "}"));
-    const explicit_empty = "{\"role\":\"hub\",\"local_id\":1,\"peers\":[{\"id\":2,\"endpoint\":\"\",\"allowed_src\":\"10.0.0.2/32\",\"psk\":\"" ++ ("a" ** 64) ++ "\"}]}";
+    const explicit_empty = "{\"role\":\"hub\",\"local_id\":1,\"peers\":[{\"id\":2,\"endpoint\":\"\",\"allowed_src\":\"10.0.0.2/32\",\"psk\":\"" ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++ "\"}]}";
     try std.testing.expectError(error.InvalidEndpoint, Config.fromJson(a, explicit_empty));
 }
 
@@ -779,7 +779,7 @@ test "default local_tun_mtu is the safe inner MTU for a 1500 underlay (issue #98
 test "validate: a peer or local id beyond the u16 key_id range is rejected (issue #34)" {
     var cfg = Config.default();
     cfg.peer_count = 1;
-    cfg.peers[0] = .{ .id = 0x1_0000, .endpoint = test_endpoint, .psk = [_]u8{0x5a} ** 32 };
+    cfg.peers[0] = .{ .id = 0x1_0000, .endpoint = test_endpoint, .psk = @as([32]u8, @splat(0x5a)) };
     try std.testing.expectError(SanityError.PeerIdOutOfRange, cfg.validate(&.{}));
 
     // The maximum in-range id clears the gate.
@@ -794,7 +794,7 @@ test "validate: a peer or local id beyond the u16 key_id range is rejected (issu
 test "validate: virtual/host subnet overlap is rejected" {
     var cfg = Config.default(); // 10.0.0.0/24
     cfg.peer_count = 1;
-    cfg.peers[0] = .{ .id = 2, .endpoint = test_endpoint, .psk = [_]u8{0x5a} ** 32 };
+    cfg.peers[0] = .{ .id = 2, .endpoint = test_endpoint, .psk = @as([32]u8, @splat(0x5a)) };
     const overlap = Cidr{ .network = 0x0A00_0000, .prefix = 16 }; // 10.0.0.0/16
     try std.testing.expectError(SanityError.SubnetOverlap, cfg.validate(&.{overlap}));
 
@@ -811,31 +811,31 @@ test "validate: a missing/all-zero per-peer PSK is rejected (mandatory PSK, iron
     // A peer with an all-zero PSK is still rejected.
     var zero = Config.default();
     zero.peer_count = 1;
-    zero.peers[0] = .{ .id = 2, .endpoint = test_endpoint, .psk = [_]u8{0} ** 32 };
+    zero.peers[0] = .{ .id = 2, .endpoint = test_endpoint, .psk = @as([32]u8, @splat(0)) };
     try std.testing.expectError(SanityError.InvalidPsk, zero.validate(&.{}));
 
     // A provisioned per-peer PSK clears the gate.
     var cfg = Config.default();
     cfg.peer_count = 1;
-    cfg.peers[0] = .{ .id = 2, .endpoint = test_endpoint, .psk = [_]u8{0x01} ** 32 };
+    cfg.peers[0] = .{ .id = 2, .endpoint = test_endpoint, .psk = @as([32]u8, @splat(0x01)) };
     try cfg.validate(&.{});
 }
 
 test "validate: reusing one PSK across peers is rejected (per-peer isolation, issue #13)" {
     var cfg = Config.default();
     cfg.peer_count = 2;
-    cfg.peers[0] = .{ .id = 2, .endpoint = test_endpoint, .psk = [_]u8{0x5a} ** 32 };
-    cfg.peers[1] = .{ .id = 3, .endpoint = test_endpoint, .psk = [_]u8{0x5a} ** 32 };
+    cfg.peers[0] = .{ .id = 2, .endpoint = test_endpoint, .psk = @as([32]u8, @splat(0x5a)) };
+    cfg.peers[1] = .{ .id = 3, .endpoint = test_endpoint, .psk = @as([32]u8, @splat(0x5a)) };
     try std.testing.expectError(SanityError.DuplicatePsk, cfg.validate(&.{}));
 
     // Distinct per-link PSKs are accepted.
-    cfg.peers[1].psk = [_]u8{0x6b} ** 32;
+    cfg.peers[1].psk = @as([32]u8, @splat(0x6b));
     try cfg.validate(&.{});
 }
 
 test "JSON Parser & Sanity Check" {
     const a = std.testing.allocator;
-    const psk_hex = "0123456789abcdef" ** 4; // 64 hex chars
+    const psk_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; // 64 hex chars
 
     // A document with a peer maps every field and decodes the hex PSK.
     const ok =
@@ -902,20 +902,20 @@ test "fromJson: explicit listen_ports array wins over the singular field and the
     // gates run first).
     var dup = try Config.fromJson(a, "{ \"listen_ports\": [18020, 18020] }");
     dup.peer_count = 1;
-    dup.peers[0] = .{ .id = 2, .endpoint = test_endpoint, .psk = [_]u8{0x01} ** 32 };
+    dup.peers[0] = .{ .id = 2, .endpoint = test_endpoint, .psk = @as([32]u8, @splat(0x01)) };
     try std.testing.expectError(SanityError.DuplicateListenPort, dup.validate(&.{}));
 
     // The default port set passes the fuse (one peer present).
     var ok = Config.default();
     ok.peer_count = 1;
-    ok.peers[0] = .{ .id = 2, .endpoint = test_endpoint, .psk = [_]u8{0x01} ** 32 };
+    ok.peers[0] = .{ .id = 2, .endpoint = test_endpoint, .psk = @as([32]u8, @splat(0x01)) };
     try ok.validate(&.{});
     try std.testing.expectEqualSlices(u16, &DEFAULT_LISTEN_PORTS, ok.listenPorts());
 }
 
 test "fromJson: a top-level mesh-wide psk is loudly rejected (issue #13 tripwire)" {
     const a = std.testing.allocator;
-    const psk_hex = "0123456789abcdef" ** 4;
+    const psk_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     // The mesh-wide top-level PSK was removed in #13; an old config carrying it
     // must fail rather than be silently ignored.
     const old = "{ \"psk\": \"" ++ psk_hex ++ "\" }";
@@ -924,7 +924,7 @@ test "fromJson: a top-level mesh-wide psk is loudly rejected (issue #13 tripwire
 
 test "fromJson: a missing or malformed per-peer psk is rejected (issue #13)" {
     const a = std.testing.allocator;
-    const psk_hex = "0123456789abcdef" ** 4;
+    const psk_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     // Missing peer psk.
     const missing = "{ \"local_id\": 1, \"peers\": [ { \"id\": 2, \"endpoint\": \"10.0.0.2:51820\" } ] }";
@@ -936,7 +936,7 @@ test "fromJson: a missing or malformed per-peer psk is rejected (issue #13)" {
     try std.testing.expectError(error.InvalidPsk, Config.fromJson(a, short));
 
     // Malformed (non-hex) peer psk of the right length.
-    const non_hex = "zz" ++ ("0123456789abcdef" ** 3) ++ "abcdefabcdefabcd"; // 64 chars, leading non-hex
+    const non_hex = "zz0123456789abcdef0123456789abcdef0123456789abcdefabcdefabcdefabcd"; // 64 chars, leading non-hex
     const bad_hex =
         "{ \"local_id\": 1, \"peers\": [ { \"id\": 2, \"endpoint\": \"10.0.0.2:51820\", \"psk\": \"" ++
         non_hex ++ "\" } ] }";
@@ -956,8 +956,8 @@ test "validate: role=hub requires specific, non-overlapping peer allowed_src (is
     var cfg = Config.default();
     cfg.role = .hub;
     cfg.peer_count = 2;
-    cfg.peers[0] = .{ .id = 2, .endpoint = test_endpoint, .allowed_src = .{ .network = 0x0A00_0002, .prefix = 32 }, .psk = [_]u8{0x5a} ** 32 };
-    cfg.peers[1] = .{ .id = 3, .endpoint = test_endpoint, .allowed_src = .{ .network = 0x0A00_0003, .prefix = 32 }, .psk = [_]u8{0x6b} ** 32 };
+    cfg.peers[0] = .{ .id = 2, .endpoint = test_endpoint, .allowed_src = .{ .network = 0x0A00_0002, .prefix = 32 }, .psk = @as([32]u8, @splat(0x5a)) };
+    cfg.peers[1] = .{ .id = 3, .endpoint = test_endpoint, .allowed_src = .{ .network = 0x0A00_0003, .prefix = 32 }, .psk = @as([32]u8, @splat(0x6b)) };
     try cfg.validate(&.{});
 
     // A permissive 0.0.0.0/0 allowed_src is rejected for a hub peer.
@@ -973,7 +973,7 @@ test "validate: role=hub requires specific, non-overlapping peer allowed_src (is
 test "validate: role=spoke needs exactly one hub and a local target (issue #21)" {
     var cfg = Config.default();
     cfg.role = .spoke;
-    cfg.peers[0] = .{ .id = 1, .endpoint = test_endpoint, .psk = [_]u8{0x5a} ** 32 };
+    cfg.peers[0] = .{ .id = 1, .endpoint = test_endpoint, .psk = @as([32]u8, @splat(0x5a)) };
 
     // Zero peers (no hub) is rejected.
     cfg.peer_count = 0;
@@ -981,7 +981,7 @@ test "validate: role=spoke needs exactly one hub and a local target (issue #21)"
 
     // Two peers (ambiguous hub) is rejected.
     cfg.peer_count = 2;
-    cfg.peers[1] = .{ .id = 2, .endpoint = test_endpoint, .psk = [_]u8{0x6b} ** 32 };
+    cfg.peers[1] = .{ .id = 2, .endpoint = test_endpoint, .psk = @as([32]u8, @splat(0x6b)) };
     try std.testing.expectError(SanityError.SpokeNeedsOneHub, cfg.validate(&.{}));
 
     // One hub but no local target (no local_routes, no local_tun_ip) is rejected.
@@ -1001,7 +1001,7 @@ test "validate: role=spoke needs exactly one hub and a local target (issue #21)"
 
 test "fromJson: parses role and route arrays (issue #21)" {
     const a = std.testing.allocator;
-    const psk_hex = "0123456789abcdef" ** 4;
+    const psk_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     const spoke =
         "{ \"role\": \"spoke\", \"local_id\": 2, \"local_tun_ip\": \"10.0.0.2/24\"," ++
@@ -1108,8 +1108,8 @@ test "Cidr.contains: /0 is permissive, /32 is exact" {
 
 test "fromJson: peers array is parsed into the registry spec" {
     const a = std.testing.allocator;
-    const psk2 = "0123456789abcdef" ** 4;
-    const psk3 = "fedcba9876543210" ** 4;
+    const psk2 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const psk3 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
     const doc =
         "{ \"local_id\": 1, \"peers\": [" ++
         "{ \"id\": 2, \"endpoint\": \"10.0.0.2:51820\", \"allowed_src\": \"10.0.0.2/32\", \"psk\": \"" ++ psk2 ++ "\" }," ++
@@ -1134,8 +1134,8 @@ test "fromJson: peers array is parsed into the registry spec" {
 
 test "fromJson: optional peer name parses, omission stays anonymous, bad values rejected" {
     const a = std.testing.allocator;
-    const psk2 = "0123456789abcdef" ** 4;
-    const psk3 = "fedcba9876543210" ** 4;
+    const psk2 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const psk3 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 
     // Peer 2 has a name; peer 3 omits it and must stay anonymous (name_len == 0).
     const doc =
@@ -1150,7 +1150,7 @@ test "fromJson: optional peer name parses, omission stays anonymous, bad values 
     try std.testing.expectEqualStrings("", cfg.peers[1].nameSlice());
 
     // A name longer than MAX_PEER_NAME_LEN is rejected at parse.
-    const long_name = "x" ** (MAX_PEER_NAME_LEN + 1);
+    const long_name = @as([MAX_PEER_NAME_LEN + 1]u8, @splat('x'));
     const too_long =
         "{ \"local_id\": 1, \"peers\": [ { \"id\": 2, \"endpoint\": \"10.0.0.2:51820\", \"psk\": \"" ++
         psk2 ++ "\", \"name\": \"" ++ long_name ++ "\" } ] }";
@@ -1172,9 +1172,10 @@ test "parsePeerName: bounds length and restricts to printable ASCII" {
     try std.testing.expectEqualStrings("colo-hub 7", buf[0..n]);
 
     // The exact maximum length is accepted; one byte over is rejected.
-    const max_name = "y" ** MAX_PEER_NAME_LEN;
-    _ = try parsePeerName(&buf, max_name);
-    try std.testing.expectError(error.PeerNameTooLong, parsePeerName(&buf, "z" ** (MAX_PEER_NAME_LEN + 1)));
+    const max_name = @as([MAX_PEER_NAME_LEN]u8, @splat('y'));
+    _ = try parsePeerName(&buf, &max_name);
+    const over_name = @as([MAX_PEER_NAME_LEN + 1]u8, @splat('z'));
+    try std.testing.expectError(error.PeerNameTooLong, parsePeerName(&buf, &over_name));
 
     // Control chars (NUL, newline) and high bytes are rejected.
     try std.testing.expectError(error.PeerNameInvalidChar, parsePeerName(&buf, "a\x00b"));
@@ -1185,8 +1186,8 @@ test "parsePeerName: bounds length and restricts to printable ASCII" {
 test "per-peer PSKs derive different link keys (issue #13 AC)" {
     const a = std.testing.allocator;
     const crypto = @import("crypto.zig");
-    const psk2 = "0123456789abcdef" ** 4;
-    const psk3 = "fedcba9876543210" ** 4;
+    const psk2 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const psk3 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
     const doc =
         "{ \"local_id\": 1, \"peers\": [" ++
         "{ \"id\": 2, \"endpoint\": \"10.0.0.2:51820\", \"psk\": \"" ++ psk2 ++ "\" }," ++

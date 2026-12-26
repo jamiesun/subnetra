@@ -338,7 +338,7 @@ fn flagValue(args: std.process.Args, flag: []const u8) ?[]const u8 {
 
 // --- tests -----------------------------------------------------------------
 
-const TEST_PSK: crypto.Key = [_]u8{0x5a} ** crypto.KEY_LEN;
+const TEST_PSK: crypto.Key = @as([crypto.KEY_LEN]u8, @splat(0x5a));
 const TEST_FROM: u32 = 2;
 const TEST_TO: u32 = 1;
 const TEST_EPOCH: u64 = bt.protocol_vectors.MIN_EPOCH;

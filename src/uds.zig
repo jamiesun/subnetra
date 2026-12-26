@@ -575,9 +575,9 @@ pub fn formatStatusJson(
     }
 
     W.p(out, &len, "],\"counters\":{{", .{});
-    inline for (std.meta.fields(stats.Counters), 0..) |f, idx| {
+    inline for (@typeInfo(stats.Counters).@"struct".field_names, 0..) |name, idx| {
         if (idx != 0) W.p(out, &len, ",", .{});
-        W.p(out, &len, "\"{s}\":{d}", .{ f.name, @field(counters.*, f.name) });
+        W.p(out, &len, "\"{s}\":{d}", .{ name, @field(counters.*, name) });
     }
     W.p(out, &len, "}}}}", .{});
 
@@ -865,11 +865,11 @@ test "parseCommand: show / save / status / errors" {
 
 test "formatStatus: renders meta, peers, and counters; never prints secrets" {
     var reg = peer.PeerRegistry.init(1);
-    const psk: @import("crypto.zig").Key = [_]u8{0xAB} ** 32;
+    const psk: @import("crypto.zig").Key = @as([32]u8, @splat(0xAB));
     const ep = try @import("config.zig").parseEndpoint("203.0.113.7:51820");
     _ = try reg.add(psk, 2, ep, try @import("config.zig").parseCidr("10.0.0.2/32"), 1_700_000_000_000_000_000);
     // A second, NAMED peer: the human line gains `name=<...>` (observability only).
-    const psk2: @import("crypto.zig").Key = [_]u8{0xCD} ** 32;
+    const psk2: @import("crypto.zig").Key = @as([32]u8, @splat(0xCD));
     const ep2 = try @import("config.zig").parseEndpoint("203.0.113.9:51820");
     const np = try reg.add(psk2, 5, ep2, try @import("config.zig").parseCidr("10.0.0.5/32"), 1_700_000_000_000_000_000);
     np.name_len = try @import("config.zig").parsePeerName(&np.name, "core-hub");
@@ -904,7 +904,7 @@ test "formatStatus: renders meta, peers, and counters; never prints secrets" {
 
 test "formatStatusJson: valid versioned schema, derived age/online, no secrets (issue #105)" {
     var reg = peer.PeerRegistry.init(1);
-    const psk: @import("crypto.zig").Key = [_]u8{0xAB} ** 32;
+    const psk: @import("crypto.zig").Key = @as([32]u8, @splat(0xAB));
     const ep = try @import("config.zig").parseEndpoint("203.0.113.7:51820");
     // Peer 2 was last seen 5s before `now` (online); peer 3 is waiting for its first packet.
     const now: u64 = 1_700_000_100_000_000_000;
@@ -1006,7 +1006,7 @@ test "routed status fits one profile-sized datagram with maximum-width fields" {
     }
     const meta = DaemonMeta{ .version = "255.255.255", .mode = "raw_direct", .local_id = 65535, .listen_port = 65535, .tun_name = "abcdefghijklmno" };
     var c = stats.Counters{};
-    inline for (std.meta.fields(stats.Counters)) |f| @field(c, f.name) = std.math.maxInt(u64);
+    inline for (@typeInfo(stats.Counters).@"struct".field_names) |name| @field(c, name) = std.math.maxInt(u64);
     var buf: [MAX_REPLY]u8 = undefined;
     var full: [65536]u8 = undefined;
     const text = formatStatusJson(&buf, meta, &reg, &c, std.math.maxInt(u64), 90);

@@ -36,36 +36,36 @@ pub fn build(b: *std.Build) void {
     // `-Doptimize=...` and `--release=...` overrides (e.g. `-Doptimize=Debug`
     // for local development).
     const explicit_optimize = b.option(
-        std.builtin.OptimizeMode,
+        std.builtin.Optimize,
         "optimize",
         "Prioritize performance, safety, or binary size",
     );
-    const optimize: std.builtin.OptimizeMode = explicit_optimize orelse switch (b.release_mode) {
-        .off, .any, .small => .ReleaseSmall,
-        .fast => .ReleaseFast,
-        .safe => .ReleaseSafe,
+    const optimize: std.builtin.Optimize = explicit_optimize orelse switch (b.graph.release_mode) {
+        .off, .any, .small => .small,
+        .fast => .fast,
+        .safe => .safe,
     };
     // Unit tests default to Debug on a bare `zig build test`, but honor an
     // explicit `-Doptimize=...` / `--release=...` so `zig build test
-    // -Doptimize=ReleaseSafe` (and `--fuzz=...`) actually compiles the core
+    // -Doptimize=safe` (and `--fuzz=...`) actually compiles the core
     // module under the requested optimize mode instead of falling back to Debug.
-    const test_optimize: std.builtin.OptimizeMode = explicit_optimize orelse switch (b.release_mode) {
-        .off => .Debug,
-        .any, .small => .ReleaseSmall,
-        .fast => .ReleaseFast,
-        .safe => .ReleaseSafe,
+    const test_optimize: std.builtin.Optimize = explicit_optimize orelse switch (b.graph.release_mode) {
+        .off => .debug,
+        .any, .small => .small,
+        .fast => .fast,
+        .safe => .safe,
     };
 
-    // Strip debug symbols by default for ReleaseSmall and ReleaseFast so
-    // ReleaseFast artifacts stay compact (~660-730 KiB static musl instead of
+    // Strip debug symbols by default for small and fast so
+    // fast artifacts stay compact (~660-730 KiB static musl instead of
     // ~5 MiB with DWARF). Pass `-Dstrip=false` when profiling with symbols.
     const strip: bool = b.option(
         bool,
         "strip",
-        "Strip debug symbols from executables (default: true for ReleaseSmall/ReleaseFast)",
+        "Strip debug symbols from executables (default: true for small/fast)",
     ) orelse switch (optimize) {
-        .ReleaseSmall, .ReleaseFast => true,
-        .Debug, .ReleaseSafe => false,
+        .small, .fast => true,
+        .debug, .safe => false,
     };
 
     // Shared core library module: re-exports config / policy / crypto / tun /
@@ -192,7 +192,7 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the subnetrad daemon");
     const run_cmd = b.addRunArtifact(subnetrad);
     run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| run_cmd.addArgs(args);
+    run_cmd.addPassthruArgs();
     run_step.dependOn(&run_cmd.step);
 
     // `zig build test` runs every `test` block reachable from the core module

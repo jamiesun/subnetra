@@ -461,13 +461,13 @@ fn dropCapabilities() !void {
     }
 
     var hdr = linux.cap_user_header_t{ .version = CAP_VERSION_3, .pid = 0 };
-    var cur = [_]linux.cap_user_data_t{.{ .effective = 0, .permitted = 0, .inheritable = 0 }} ** 2;
+    var cur = @as([2]linux.cap_user_data_t, @splat(.{ .effective = 0, .permitted = 0, .inheritable = 0 }));
     const had_caps = blk: {
         if (linux.errno(linux.capget(&hdr, &cur[0])) != .SUCCESS) break :blk false;
         break :blk (cur[0].permitted | cur[0].effective | cur[1].permitted | cur[1].effective) != 0;
     };
 
-    var data = [_]linux.cap_user_data_t{.{ .effective = 0, .permitted = 0, .inheritable = 0 }} ** 2;
+    var data = @as([2]linux.cap_user_data_t, @splat(.{ .effective = 0, .permitted = 0, .inheritable = 0 }));
     if (linux.errno(linux.capset(&hdr, &data[0])) != .SUCCESS) {
         if (had_caps) return error.CapDropFailed;
         // Already unprivileged: nothing meaningful to drop.

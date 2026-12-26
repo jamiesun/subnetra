@@ -255,7 +255,7 @@ pub fn main(init: std.process.Init) !void {
         if (npeers > config.MAX_PEERS) npeers = config.MAX_PEERS;
     }
 
-    const psk: crypto.Key = [_]u8{0x42} ** crypto.KEY_LEN;
+    const psk: crypto.Key = @as([crypto.KEY_LEN]u8, @splat(0x42));
     var fx: Fixture = undefined;
     buildFixture(&fx, psk) catch {
         writeErr(io, "forward-bench: fixture construction FAILED — aborting\n");
@@ -495,7 +495,7 @@ fn flagValue(args: std.process.Args, flag: []const u8) ?[]const u8 {
 }
 
 test "forward-bench fixture: tx encode -> rx decode round-trip recovers inner packet and routes" {
-    const psk: crypto.Key = [_]u8{0x42} ** crypto.KEY_LEN;
+    const psk: crypto.Key = @as([crypto.KEY_LEN]u8, @splat(0x42));
     var fx: Fixture = undefined;
     try buildFixture(&fx, psk);
     const hub = &fx.hub;
@@ -533,7 +533,7 @@ test "forward-bench craftIpv4 produces a parser-valid packet" {
 }
 
 test "forward-bench wide registry: obfuscated datagram trial-selects its sender, junk misses the sweep" {
-    const psk: crypto.Key = [_]u8{0x42} ** crypto.KEY_LEN;
+    const psk: crypto.Key = @as([crypto.KEY_LEN]u8, @splat(0x42));
     var reg: peer.PeerRegistry = undefined;
     try buildWideRegistry(&reg, psk, 8);
     const last_id: u32 = 9; // ids 2..9; the sender is trialed last (worst case)

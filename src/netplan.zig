@@ -262,7 +262,7 @@ test "render: deterministic plan with address, route, and MTU" {
         .id = 3,
         .endpoint = undefined,
         .allowed_src = try config.parseCidr("192.168.31.0/24"),
-        .psk = [_]u8{0x5a} ** 32,
+        .psk = @as([32]u8, @splat(0x5a)),
     };
 
     var buf: [4096]u8 = undefined;
@@ -299,7 +299,7 @@ test "render bsd: macOS ifconfig/route recipe with utun point-to-point address" 
         .id = 3,
         .endpoint = undefined,
         .allowed_src = try config.parseCidr("192.168.31.0/24"),
-        .psk = [_]u8{0x5a} ** 32,
+        .psk = @as([32]u8, @splat(0x5a)),
     };
 
     var buf: [4096]u8 = undefined;
@@ -318,7 +318,7 @@ test "render: warns when configured MTU exceeds the path maximum" {
     var cfg = config.Config.default();
     cfg.local_tun_mtu = 1452; // > 1436 on a 1500 path
     cfg.peer_count = 1;
-    cfg.peers[0] = .{ .id = 2, .endpoint = undefined, .psk = [_]u8{0x5a} ** 32 };
+    cfg.peers[0] = .{ .id = 2, .endpoint = undefined, .psk = @as([32]u8, @splat(0x5a)) };
 
     var buf: [4096]u8 = undefined;
     const plan = try render(&buf, cfg, "snr0", 1500, .iproute2);
@@ -329,7 +329,7 @@ test "render: warns when configured MTU exceeds the path maximum" {
 test "render: a bare default config emits no MTU warning on a 1500 path (issue #98)" {
     var cfg = config.Config.default();
     cfg.peer_count = 1;
-    cfg.peers[0] = .{ .id = 2, .endpoint = undefined, .psk = [_]u8{0x5a} ** 32 };
+    cfg.peers[0] = .{ .id = 2, .endpoint = undefined, .psk = @as([32]u8, @splat(0x5a)) };
 
     var buf: [4096]u8 = undefined;
     const plan = try render(&buf, cfg, "snr0", DEFAULT_PATH_MTU, .iproute2);
@@ -342,7 +342,7 @@ test "render: unset local_tun_ip emits a placeholder, /0 allowed_src emits no ro
     cfg.local_tun_ip = null;
     cfg.peer_count = 1;
     // Default allowed_src is 0.0.0.0/0.
-    cfg.peers[0] = .{ .id = 2, .endpoint = undefined, .psk = [_]u8{0x5a} ** 32 };
+    cfg.peers[0] = .{ .id = 2, .endpoint = undefined, .psk = @as([32]u8, @splat(0x5a)) };
 
     var buf: [4096]u8 = undefined;
     const plan = try render(&buf, cfg, "snr0", 1500, .iproute2);

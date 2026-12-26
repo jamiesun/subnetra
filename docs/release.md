@@ -42,7 +42,7 @@ In that mode every missing prerequisite is a **hard failure** (not a skip):
 | `nft` (nftables)   | source NAT in the isolated management-overlay test | distro package `nftables` |
 | `python3`          | validates provisioning permissions, status and recovery samples | distro package `python3` |
 | `jq` and `git` | exporter test and pinned 0.9.0/0.10.0 builds | distro packages `jq` and `git`; use full history |
-| `zig` 0.16.0       | native + foreign cross-build                     | pinned tarball (see workflows) |
+| `zig` 0.17.0       | native + foreign cross-build                     | pinned tarball (see workflows) |
 
 A privileged container is the simplest way to get all of this:
 
@@ -89,7 +89,7 @@ GitHub Actions, appends it to the job summary:
 ```
 release_gate=1
 git_commit=<short sha>
-zig_version=0.16.0
+zig_version=0.17.0
 native_target=x86_64-linux-musl
 native_size_bytes=<size>
 native_static=yes

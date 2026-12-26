@@ -299,7 +299,7 @@ test "slot indexes preserve collisions and shared transient endpoints" {
 }
 
 test "registry: add, lookup, and directional keys agree across the link" {
-    const psk: crypto.Key = [_]u8{0x5a} ** crypto.KEY_LEN;
+    const psk: crypto.Key = @as([crypto.KEY_LEN]u8, @splat(0x5a));
     const epoch: u64 = 1_700_000_000_000_000_000;
 
     var hub = PeerRegistry.init(1); // local node is the hub (id 1)
@@ -321,7 +321,7 @@ test "registry: add, lookup, and directional keys agree across the link" {
 }
 
 test "registry: rejects reserved id, self-reference, duplicates, and overflow" {
-    const psk: crypto.Key = [_]u8{0x5a} ** crypto.KEY_LEN;
+    const psk: crypto.Key = @as([crypto.KEY_LEN]u8, @splat(0x5a));
     const any = config.Cidr{ .network = 0, .prefix = 0 };
     const epoch: u64 = 1_700_000_000_000_000_000;
 
@@ -351,7 +351,7 @@ test "registry: rejects reserved id, self-reference, duplicates, and overflow" {
 }
 
 test "registry: enforces the u16 key_id range for peer and local ids (issue #34)" {
-    const psk: crypto.Key = [_]u8{0x5a} ** crypto.KEY_LEN;
+    const psk: crypto.Key = @as([crypto.KEY_LEN]u8, @splat(0x5a));
     const any = config.Cidr{ .network = 0, .prefix = 0 };
     const epoch: u64 = 1_700_000_000_000_000_000;
 
@@ -370,7 +370,7 @@ test "registry: enforces the u16 key_id range for peer and local ids (issue #34)
 test "registry: fromConfig requires a local_id when peers are present" {
     var cfg = config.Config.default();
     cfg.peer_count = 1;
-    cfg.peers[0] = .{ .id = 2, .endpoint = testEndpoint("10.0.0.2:51820"), .allowed_src = .{ .network = 0, .prefix = 0 }, .psk = [_]u8{0x5a} ** 32 };
+    cfg.peers[0] = .{ .id = 2, .endpoint = testEndpoint("10.0.0.2:51820"), .allowed_src = .{ .network = 0, .prefix = 0 }, .psk = @as([32]u8, @splat(0x5a)) };
     const epoch: u64 = 1_700_000_000_000_000_000;
 
     cfg.local_id = 0;
@@ -396,8 +396,8 @@ test "registry: bootEpoch is non-zero and time-ordered" {
 }
 
 test "registry: fromConfig carries the peer name as resident metadata only" {
-    const psk2 = [_]u8{0x5a} ** 32;
-    const psk3 = [_]u8{0x6b} ** 32;
+    const psk2 = @as([32]u8, @splat(0x5a));
+    const psk3 = @as([32]u8, @splat(0x6b));
     const epoch: u64 = 1_700_000_000_000_000_000;
 
     var cfg = config.Config.default();

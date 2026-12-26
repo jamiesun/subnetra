@@ -280,7 +280,7 @@ test "deriveInitialPolicy: manual role yields an empty policy (issue #21)" {
     var cfg = config.Config.default();
     cfg.role = .manual;
     cfg.peer_count = 1;
-    cfg.peers[0] = .{ .id = 2, .endpoint = undefined, .psk = [_]u8{0x5a} ** 32 };
+    cfg.peers[0] = .{ .id = 2, .endpoint = undefined, .psk = @as([32]u8, @splat(0x5a)) };
     var buf: [8]PolicyEntry = undefined;
     const out = try deriveInitialPolicy(cfg, &buf);
     try std.testing.expectEqual(@as(usize, 0), out.len);
@@ -290,8 +290,8 @@ test "deriveInitialPolicy: hub relays each peer's owned prefix (issue #21)" {
     var cfg = config.Config.default();
     cfg.role = .hub;
     cfg.peer_count = 2;
-    cfg.peers[0] = .{ .id = 2, .endpoint = undefined, .allowed_src = try parseCidr("10.0.0.2/32"), .psk = [_]u8{0x5a} ** 32 };
-    cfg.peers[1] = .{ .id = 3, .endpoint = undefined, .allowed_src = try parseCidr("10.0.0.3/32"), .psk = [_]u8{0x6b} ** 32 };
+    cfg.peers[0] = .{ .id = 2, .endpoint = undefined, .allowed_src = try parseCidr("10.0.0.2/32"), .psk = @as([32]u8, @splat(0x5a)) };
+    cfg.peers[1] = .{ .id = 3, .endpoint = undefined, .allowed_src = try parseCidr("10.0.0.3/32"), .psk = @as([32]u8, @splat(0x6b)) };
     var buf: [8]PolicyEntry = undefined;
     const out = try deriveInitialPolicy(cfg, &buf);
     try std.testing.expectEqual(@as(usize, 2), out.len);
@@ -308,7 +308,7 @@ test "deriveInitialPolicy: spoke local /32 wins over the hub default route (issu
     var cfg = config.Config.default(); // virtual_subnet 10.0.0.0/24
     cfg.role = .spoke;
     cfg.peer_count = 1;
-    cfg.peers[0] = .{ .id = 1, .endpoint = undefined, .allowed_src = try parseCidr("10.0.0.0/24"), .psk = [_]u8{0x5a} ** 32 };
+    cfg.peers[0] = .{ .id = 1, .endpoint = undefined, .allowed_src = try parseCidr("10.0.0.0/24"), .psk = @as([32]u8, @splat(0x5a)) };
     cfg.local_route_count = 1;
     cfg.local_routes[0] = try parseCidr("10.0.0.2/32");
 
@@ -328,7 +328,7 @@ test "deriveInitialPolicy: spoke without local_routes uses local_tun_ip as a /32
     var cfg = config.Config.default();
     cfg.role = .spoke;
     cfg.peer_count = 1;
-    cfg.peers[0] = .{ .id = 1, .endpoint = undefined, .allowed_src = try parseCidr("10.0.0.0/24"), .psk = [_]u8{0x5a} ** 32 };
+    cfg.peers[0] = .{ .id = 1, .endpoint = undefined, .allowed_src = try parseCidr("10.0.0.0/24"), .psk = @as([32]u8, @splat(0x5a)) };
     // A /24 host address must collapse to a /32 local route, NOT the whole /24.
     cfg.local_tun_ip = try parseCidr("10.0.0.2/24");
 
@@ -344,7 +344,7 @@ test "deriveInitialPolicy: spoke remote_routes route specific subnets via the hu
     var cfg = config.Config.default();
     cfg.role = .spoke;
     cfg.peer_count = 1;
-    cfg.peers[0] = .{ .id = 1, .endpoint = undefined, .allowed_src = try parseCidr("0.0.0.0/0"), .psk = [_]u8{0x5a} ** 32 };
+    cfg.peers[0] = .{ .id = 1, .endpoint = undefined, .allowed_src = try parseCidr("0.0.0.0/0"), .psk = @as([32]u8, @splat(0x5a)) };
     cfg.local_route_count = 1;
     cfg.local_routes[0] = try parseCidr("192.168.10.0/24");
     cfg.remote_route_count = 1;
@@ -364,8 +364,8 @@ test "deriveInitialPolicy: OutOfSpace when the buffer is too small" {
     var cfg = config.Config.default();
     cfg.role = .hub;
     cfg.peer_count = 2;
-    cfg.peers[0] = .{ .id = 2, .endpoint = undefined, .allowed_src = try parseCidr("10.0.0.2/32"), .psk = [_]u8{0x5a} ** 32 };
-    cfg.peers[1] = .{ .id = 3, .endpoint = undefined, .allowed_src = try parseCidr("10.0.0.3/32"), .psk = [_]u8{0x6b} ** 32 };
+    cfg.peers[0] = .{ .id = 2, .endpoint = undefined, .allowed_src = try parseCidr("10.0.0.2/32"), .psk = @as([32]u8, @splat(0x5a)) };
+    cfg.peers[1] = .{ .id = 3, .endpoint = undefined, .allowed_src = try parseCidr("10.0.0.3/32"), .psk = @as([32]u8, @splat(0x6b)) };
     var buf: [1]PolicyEntry = undefined;
     try std.testing.expectError(DeriveError.OutOfSpace, deriveInitialPolicy(cfg, &buf));
 }

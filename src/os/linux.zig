@@ -593,8 +593,9 @@ test "TUN: open instantiates a real L3 netdev" {
 
     // While the fd is open the kernel exposes the netdev under sysfs.
     var buf: [64]u8 = undefined;
-    const sys_path = try std.fmt.bufPrintZ(&buf, "/sys/class/net/{s}", .{dev.ifname()});
-    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.access(sys_path.ptr, 0)));
+    const sys_path = try std.fmt.bufPrint(buf[0 .. buf.len - 1], "/sys/class/net/{s}", .{dev.ifname()});
+    buf[sys_path.len] = 0;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.access(@ptrCast(&buf), 0)));
 }
 
 test "vnetSplitGso: splits TCPv4 GSO super-packet with valid IP/TCP checksums and flags" {

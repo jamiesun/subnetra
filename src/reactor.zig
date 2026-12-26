@@ -887,7 +887,7 @@ fn addrOf(fd: sys.fd_t) !sys.sockaddr.in {
 }
 
 fn ipPkt(src: [4]u8, dst: [4]u8) [28]u8 {
-    var p = [_]u8{0} ** 28;
+    var p = @as([28]u8, @splat(0));
     p[0] = 0x45; // IPv4, IHL=5
     p[3] = 28; // total length
     p[8] = 64; // TTL
@@ -913,7 +913,7 @@ fn sameEndpoint(endpoint: ?sys.sockaddr.in, b: sys.sockaddr.in) bool {
 }
 
 test "return path changes only for source-checked data or an empty keepalive" {
-    const psk: crypto.Key = [_]u8{0x73} ** crypto.KEY_LEN;
+    const psk: crypto.Key = @as([crypto.KEY_LEN]u8, @splat(0x73));
     const seed = fakeAddr(2000);
     const moved = fakeAddr(2001);
     const other = fakeAddr(2002);
@@ -999,10 +999,10 @@ test "routed ingress learns only from an assigned LAN and rejects a wrong next h
 }
 
 test "a pending hub link drops without sealing or buffering packets" {
-    const psk: crypto.Key = [_]u8{0x74} ** crypto.KEY_LEN;
+    const psk: crypto.Key = @as([crypto.KEY_LEN]u8, @splat(0x74));
     var registry = peer.PeerRegistry.init(1);
     const pending = try registry.add(psk, 2, null, try policy.parseCidr("10.0.0.2/32"), TEST_EPOCH);
-    const other = try registry.add([_]u8{0x75} ** crypto.KEY_LEN, 3, null, try policy.parseCidr("10.0.0.3/32"), TEST_EPOCH);
+    const other = try registry.add(@as([crypto.KEY_LEN]u8, @splat(0x75)), 3, null, try policy.parseCidr("10.0.0.3/32"), TEST_EPOCH);
     try std.testing.expect(registry.findByAddr(0, 0) == null);
     var tree = policy.PolicyTree{ .entries = &.{} };
     var active = policy.ActiveTree.init(&tree);
@@ -1037,7 +1037,7 @@ test "a pending hub link drops without sealing or buffering packets" {
 test "pump: TUN->UDP seals to the policy-selected peer" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
-    const psk: crypto.Key = [_]u8{0x33} ** crypto.KEY_LEN;
+    const psk: crypto.Key = @as([crypto.KEY_LEN]u8, @splat(0x33));
 
     // tun side: a pipe whose read end the reactor drains.
     const pipe_fds = sys.pipeNonblock() catch return error.SkipZigTest;
@@ -1101,7 +1101,7 @@ test "pump: TUN->UDP seals to the policy-selected peer" {
 test "pump: obfuscated ingress trial-selects the sender, de-masks, and delivers (header obfuscation)" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
-    const psk: crypto.Key = [_]u8{0x33} ** crypto.KEY_LEN;
+    const psk: crypto.Key = @as([crypto.KEY_LEN]u8, @splat(0x33));
 
     // The reactor delivers LOCAL packets to its TUN; here the TUN is a pipe whose
     // read end the test inspects.
@@ -1179,7 +1179,7 @@ test "pump: obfuscated ingress trial-selects the sender, de-masks, and delivers 
 test "pump: obfuscated ingress fast path preserves the scan budget and roaming spends it (issue #174)" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
-    const psk: crypto.Key = [_]u8{0x35} ** crypto.KEY_LEN;
+    const psk: crypto.Key = @as([crypto.KEY_LEN]u8, @splat(0x35));
 
     const pipe_fds = sys.pipeNonblock() catch return error.SkipZigTest;
     defer _ = sys.close(pipe_fds[0]);
@@ -1280,7 +1280,7 @@ test "pump: obfuscated ingress fast path preserves the scan budget and roaming s
 test "pump: relay A -> hub -> B routes by policy target, no-reflect holds" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
-    const psk: crypto.Key = [_]u8{0x44} ** crypto.KEY_LEN;
+    const psk: crypto.Key = @as([crypto.KEY_LEN]u8, @splat(0x44));
 
     const udp_hub = try makeUdpLoopback(); // reactor (local id 1)
     defer _ = sys.close(udp_hub);
@@ -1343,7 +1343,7 @@ test "pump: relay A -> hub -> B routes by policy target, no-reflect holds" {
 test "pump: ingress delivers LOCAL target, drops strangers and inner-source spoofs" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
-    const psk: crypto.Key = [_]u8{0x55} ** crypto.KEY_LEN;
+    const psk: crypto.Key = @as([crypto.KEY_LEN]u8, @splat(0x55));
 
     const pipe_fds = sys.pipeNonblock() catch return error.SkipZigTest;
     defer _ = sys.close(pipe_fds[0]);
@@ -1397,7 +1397,7 @@ test "pump: ingress delivers LOCAL target, drops strangers and inner-source spoo
     // True stranger: a correct `key_id=2` but sealed with the WRONG key, arriving
     // from a brand-new endpoint (udp_c). It selects peer A, fails authentication,
     // and is dropped — and it MUST NOT move A's learned endpoint.
-    const wrong_key: crypto.Key = [_]u8{0x77} ** crypto.KEY_LEN;
+    const wrong_key: crypto.Key = @as([crypto.KEY_LEN]u8, @splat(0x77));
     var bad_tx = crypto.TxSession.init(wrong_key, TEST_EPOCH);
     const wl_bad = wire_v1.encodeEgress(&bad_tx, 2, &legit, &wire);
     _ = sys.sendto(udp_c, &wire, wl_bad, 0, @ptrCast(@constCast(&hub_addr)), @sizeOf(sys.sockaddr.in));
@@ -1433,7 +1433,7 @@ test "pump: ingress delivers LOCAL target, drops strangers and inner-source spoo
 test "pump: an authenticated packet from a new endpoint relearns the peer (issue #34)" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
-    const psk: crypto.Key = [_]u8{0x55} ** crypto.KEY_LEN;
+    const psk: crypto.Key = @as([crypto.KEY_LEN]u8, @splat(0x55));
 
     const pipe_fds = sys.pipeNonblock() catch return error.SkipZigTest;
     defer _ = sys.close(pipe_fds[0]);
@@ -1494,7 +1494,7 @@ test "pump: an authenticated packet from a new endpoint relearns the peer (issue
 test "pump: a replayed datagram from a new endpoint cannot move the endpoint (issue #34)" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
-    const psk: crypto.Key = [_]u8{0x55} ** crypto.KEY_LEN;
+    const psk: crypto.Key = @as([crypto.KEY_LEN]u8, @splat(0x55));
 
     const pipe_fds = sys.pipeNonblock() catch return error.SkipZigTest;
     defer _ = sys.close(pipe_fds[0]);
@@ -1552,7 +1552,7 @@ test "pump: a replayed datagram from a new endpoint cannot move the endpoint (is
 test "pump: a short datagram is counted and never crashes parseKeyId (issue #34)" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
-    const psk: crypto.Key = [_]u8{0x55} ** crypto.KEY_LEN;
+    const psk: crypto.Key = @as([crypto.KEY_LEN]u8, @splat(0x55));
 
     const udp_hub = try makeUdpLoopback();
     defer _ = sys.close(udp_hub);
@@ -1586,7 +1586,7 @@ test "pump: a short datagram is counted and never crashes parseKeyId (issue #34)
 test "pump: relay learns the source's endpoint, leaves the destination's untouched (issue #34)" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
-    const psk: crypto.Key = [_]u8{0x44} ** crypto.KEY_LEN;
+    const psk: crypto.Key = @as([crypto.KEY_LEN]u8, @splat(0x44));
 
     const udp_hub = try makeUdpLoopback();
     defer _ = sys.close(udp_hub);
@@ -1639,7 +1639,7 @@ test "pump: relay learns the source's endpoint, leaves the destination's untouch
 test "pump: an authenticated non-IPv4 inner packet is dropped before endpoint learning (#41)" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
-    const psk: crypto.Key = [_]u8{0x55} ** crypto.KEY_LEN;
+    const psk: crypto.Key = @as([crypto.KEY_LEN]u8, @splat(0x55));
 
     const pipe_fds = sys.pipeNonblock() catch return error.SkipZigTest;
     defer _ = sys.close(pipe_fds[0]);
@@ -1675,7 +1675,7 @@ test "pump: an authenticated non-IPv4 inner packet is dropped before endpoint le
     // [12..16] hold 10.0.0.2, which WOULD satisfy allowed_src if the source
     // parser skipped IPv4 validation — so this packet must be dropped at the
     // not_ipv4 gate, before any endpoint learning.
-    var bad = [_]u8{0} ** 28;
+    var bad = @as([28]u8, @splat(0));
     bad[12] = 10;
     bad[13] = 0;
     bad[14] = 0;
@@ -1695,7 +1695,7 @@ test "pump: an authenticated non-IPv4 inner packet is dropped before endpoint le
 test "keepalive: a spoke emits a sealed KEEPALIVE datagram to its hub with no host traffic (issue #96)" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
-    const psk: crypto.Key = [_]u8{0x55} ** crypto.KEY_LEN;
+    const psk: crypto.Key = @as([crypto.KEY_LEN]u8, @splat(0x55));
 
     const udp_hub = try makeUdpLoopback(); // the hub: receives the keepalive
     defer _ = sys.close(udp_hub);
@@ -1737,7 +1737,7 @@ test "keepalive: a spoke emits a sealed KEEPALIVE datagram to its hub with no ho
 test "keepalive: hub authenticated keepalive refreshes the endpoint and is not injected into the TUN (issue #96)" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
-    const psk: crypto.Key = [_]u8{0x55} ** crypto.KEY_LEN;
+    const psk: crypto.Key = @as([crypto.KEY_LEN]u8, @splat(0x55));
 
     const pipe_fds = sys.pipeNonblock() catch return error.SkipZigTest;
     defer _ = sys.close(pipe_fds[0]);
@@ -1783,7 +1783,7 @@ test "keepalive: hub authenticated keepalive refreshes the endpoint and is not i
 
     // A keepalive sealed with the WRONG key fails authentication: it is dropped
     // before the keepalive branch, so it moves nothing.
-    const bad_psk: crypto.Key = [_]u8{0x66} ** crypto.KEY_LEN;
+    const bad_psk: crypto.Key = @as([crypto.KEY_LEN]u8, @splat(0x66));
     var bad_tx = crypto.TxSession.init(crypto.deriveLinkKey(bad_psk, 2, 1), TEST_EPOCH);
     const wlb = wire_v1.encodeKeepalive(&bad_tx, 2, &wire);
     _ = sys.sendto(udp_spoke, &wire, wlb, 0, @ptrCast(@constCast(&hub_addr)), @sizeOf(sys.sockaddr.in));

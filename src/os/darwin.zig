@@ -33,7 +33,7 @@ const AF_INET_PREFIX = [4]u8{ 0, 0, 0, 2 };
 
 const ctl_info = extern struct {
     ctl_id: u32 = 0,
-    ctl_name: [MAX_KCTL_NAME]u8 = [_]u8{0} ** MAX_KCTL_NAME,
+    ctl_name: [MAX_KCTL_NAME]u8 = @as([MAX_KCTL_NAME]u8, @splat(0)),
 };
 
 const sockaddr_ctl = extern struct {
@@ -42,7 +42,7 @@ const sockaddr_ctl = extern struct {
     ss_sysaddr: u16,
     sc_id: u32,
     sc_unit: u32,
-    sc_reserved: [5]u32 = [_]u32{0} ** 5,
+    sc_reserved: [5]u32 = @as([5]u32, @splat(0)),
 };
 
 comptime {

@@ -401,7 +401,7 @@ test "UdpBatch loopback round-trips a batch (recv count, payloads, sources)" {
 
     var b = UdpBatch{};
     var total: usize = 0;
-    var seen = [_]bool{false} ** k;
+    var seen = @as([k]bool, @splat(false));
     var attempts: usize = 0;
     while (total < k and attempts < 50) : (attempts += 1) {
         if ((poller.wait(&ready, 200) catch return error.SkipZigTest) == 0) continue;

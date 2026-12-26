@@ -256,7 +256,7 @@ fn writeScaffold(io: std.Io, dir: std.Io.Dir, name: []const u8, bytes: []const u
 
 fn checkArguments(args: std.process.Args) !void {
     const flags = [_][]const u8{ "--inventory", "--out", "--rotate", "--spokes", "--subnet", "--port", "--mtu" };
-    var seen = [_]bool{false} ** flags.len;
+    var seen = @as([flags.len]bool, @splat(false));
     var it = args.iterate();
     _ = it.skip();
     while (it.next()) |arg| {
@@ -295,7 +295,7 @@ fn testKeys(n: usize, buf: []HexKey) void {
     var k: usize = 0;
     while (k < n) : (k += 1) {
         // Distinct, valid 64-hex keys; byte k repeated so each link differs.
-        const raw = [_]u8{@intCast(0x10 + k)} ** 32;
+        const raw = @as([32]u8, @splat(@intCast(0x10 + k)));
         buf[k] = std.fmt.bytesToHex(raw, .lower);
     }
 }

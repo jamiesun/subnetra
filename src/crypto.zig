@@ -46,7 +46,7 @@ pub fn deriveLinkKey(psk: Key, from_id: u32, to_id: u32) Key {
 /// Derive a 12-byte nonce from a 64-bit sequence number (low 8 bytes hold the
 /// sequence, the high bytes are reserved for continuation).
 pub fn nonceFromSeq(seq: u64) [NONCE_LEN]u8 {
-    var n = [_]u8{0} ** NONCE_LEN;
+    var n = @as([NONCE_LEN]u8, @splat(0));
     std.mem.writeInt(u64, n[0..8], seq, .little);
     return n;
 }
@@ -139,7 +139,7 @@ pub const HeaderMaskState = struct {
     pub fn init(link_key: Key) HeaderMaskState {
         var h = iv;
         h[0] ^= 0x01010000 ^ (@as(u64, KEY_LEN) << 8) ^ KEY_LEN;
-        var m = [_]u64{0} ** 16;
+        var m = @as([16]u64, @splat(0));
         inline for (0..4) |i| {
             m[i] = std.mem.readInt(u64, link_key[8 * i ..][0..8], .little);
         }
@@ -151,7 +151,7 @@ pub const HeaderMaskState = struct {
         std.debug.assert(tag.len == TAG_LEN);
         std.debug.assert(out.len <= KEY_LEN);
         var h = self.h;
-        var m = [_]u64{0} ** 16;
+        var m = @as([16]u64, @splat(0));
         m[0] = comptime std.mem.readInt(u64, OBFS_LABEL[0..8], .little);
         m[1] = comptime std.mem.readInt(u64, OBFS_LABEL[8..16], .little);
         m[2] = std.mem.readInt(u64, tag[0..8], .little);
@@ -604,7 +604,7 @@ pub const ReplayWindow = struct {
 test "Crypto Invariance: length +16 and plaintext matches" {
     var prng = std.Random.DefaultPrng.init(0xBEEF);
     const rand = prng.random();
-    const key: Key = [_]u8{0x42} ** KEY_LEN;
+    const key: Key = @as([KEY_LEN]u8, @splat(0x42));
 
     var i: usize = 0;
     while (i < 1000) : (i += 1) {
@@ -634,7 +634,7 @@ test "Nonce Monotonic: strictly increasing, no repeats" {
 }
 
 test "Crypto: auth failure is rejected (tampered tag / wrong key / wrong seq)" {
-    const key: Key = [_]u8{0x42} ** KEY_LEN;
+    const key: Key = @as([KEY_LEN]u8, @splat(0x42));
     const plain = "the quick brown fox";
 
     var sealed: [plain.len + TAG_LEN]u8 = undefined;
@@ -656,7 +656,7 @@ test "Crypto: auth failure is rejected (tampered tag / wrong key / wrong seq)" {
     try std.testing.expectError(error.AuthenticationFailed, open(key, 7, tampered_body[0..out_len], &opened));
 
     // Wrong key.
-    const wrong_key: Key = [_]u8{0x43} ** KEY_LEN;
+    const wrong_key: Key = @as([KEY_LEN]u8, @splat(0x43));
     try std.testing.expectError(error.AuthenticationFailed, open(wrong_key, 7, sealed[0..out_len], &opened));
 
     // Wrong seq (nonce mismatch) -> authentication fails, defeating replay/reorder forgery.
@@ -667,10 +667,10 @@ test "Crypto: auth failure is rejected (tampered tag / wrong key / wrong seq)" {
 }
 
 test "headerMask: deterministic, tag-bound, key-bound, and symmetric" {
-    const link_a: Key = [_]u8{0x11} ** KEY_LEN;
-    const link_b: Key = [_]u8{0x22} ** KEY_LEN;
-    const tag1: [TAG_LEN]u8 = [_]u8{0xAB} ** TAG_LEN;
-    var tag2: [TAG_LEN]u8 = [_]u8{0xAB} ** TAG_LEN;
+    const link_a: Key = @as([KEY_LEN]u8, @splat(0x11));
+    const link_b: Key = @as([KEY_LEN]u8, @splat(0x22));
+    const tag1: [TAG_LEN]u8 = @as([TAG_LEN]u8, @splat(0xAB));
+    var tag2: [TAG_LEN]u8 = @as([TAG_LEN]u8, @splat(0xAB));
     tag2[0] ^= 0x01; // a single-bit different tag
 
     var m1: [20]u8 = undefined;
@@ -734,7 +734,7 @@ test "Anti-Replay: forward shift preserves previously-seen bits" {
 }
 
 test "Link keys: directional pair agrees, namespace is disjoint" {
-    const psk: Key = [_]u8{0x5a} ** KEY_LEN;
+    const psk: Key = @as([KEY_LEN]u8, @splat(0x5a));
 
     // Sender (local=1) tx key for the link to peer 3 must equal the receiver's
     // (local=3) rx key for traffic arriving from peer 1.
@@ -765,7 +765,7 @@ test "Link keys: directional pair agrees, namespace is disjoint" {
 }
 
 test "Session epoch: distinct epochs derive distinct session keys" {
-    const link: Key = [_]u8{0x5a} ** KEY_LEN;
+    const link: Key = @as([KEY_LEN]u8, @splat(0x5a));
     const k1 = deriveSessionKey(link, 1_700_000_000_000_000_000);
     const k2 = deriveSessionKey(link, 1_700_000_000_000_000_001); // 1ns later
     try std.testing.expect(!std.mem.eql(u8, &k1, &k2));
@@ -775,7 +775,7 @@ test "Session epoch: distinct epochs derive distinct session keys" {
     try std.testing.expectEqualSlices(u8, &k1, &k1b);
 
     // A different link key under the same epoch yields a different session key.
-    const other: Key = [_]u8{0x5b} ** KEY_LEN;
+    const other: Key = @as([KEY_LEN]u8, @splat(0x5b));
     const ko = deriveSessionKey(other, 1_700_000_000_000_000_000);
     try std.testing.expect(!std.mem.eql(u8, &k1, &ko));
 }
@@ -785,7 +785,7 @@ test "Session epoch: restart with a fresh epoch avoids (key,nonce) reuse" {
     // transmit counter restarts at 1. With epoch-bound session keys, seq 1 in
     // two different lifetimes seals under different keys, so the ciphertext (and
     // the implied (key, nonce) pair) never repeats.
-    const link: Key = [_]u8{0x42} ** KEY_LEN;
+    const link: Key = @as([KEY_LEN]u8, @splat(0x42));
     const plain = "identical plaintext, identical seq, different lifetime";
 
     var s1 = TxSession.init(link, 1_700_000_000_000_000_000);

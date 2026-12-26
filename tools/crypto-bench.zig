@@ -86,7 +86,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    const key: crypto.Key = [_]u8{0x42} ** crypto.KEY_LEN;
+    const key: crypto.Key = @as([crypto.KEY_LEN]u8, @splat(0x42));
     var pt: [MAX_PLAINTEXT]u8 = undefined;
     for (pt[0..size], 0..) |*b, i| b.* = @intCast(i & 0xff);
     var ct: [MAX_PLAINTEXT + TAG_LEN]u8 = undefined;
@@ -187,7 +187,7 @@ fn flagValue(args: std.process.Args, flag: []const u8) ?[]const u8 {
 }
 
 test "seal/open round-trip self-check helper holds" {
-    const key: crypto.Key = [_]u8{0x42} ** crypto.KEY_LEN;
+    const key: crypto.Key = @as([crypto.KEY_LEN]u8, @splat(0x42));
     var pt: [64]u8 = undefined;
     for (&pt, 0..) |*b, i| b.* = @intCast(i);
     var ct: [64 + TAG_LEN]u8 = undefined;

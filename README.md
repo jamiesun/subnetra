@@ -188,7 +188,7 @@ taxonomy, and alerting examples.
 
 ## 🛠 Build from source
 
-Requires the [Zig](https://ziglang.org/) 0.16.0 toolchain — nothing else.
+Requires the [Zig](https://ziglang.org/) 0.17.0 toolchain — nothing else.
 
 ```bash
 zig build                                   # native build
