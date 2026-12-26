@@ -259,7 +259,7 @@ pub fn vnetSplitGso(raw: []u8, seg_buf: []u8, ctx: anytype) void {
         if (ihl + 20 > pkt.len) return;
         const tcp_hlen: usize = @as(usize, pkt[ihl + 12] >> 4) * 4;
         const hdr_total = ihl + tcp_hlen;
-        if (tcp_hlen < 20 or hdr_total > pkt.len or hdr_total + gso_size > seg_buf.len) return;
+        if (tcp_hlen < 20 or hdr_total > pkt.len or hdr_total + gso_size > @min(seg_buf.len, 65535)) return;
 
         const base_id = std.mem.readInt(u16, pkt[4..6], .big);
         const base_seq = std.mem.readInt(u32, pkt[ihl + 4 ..][0..4], .big);
@@ -272,7 +272,7 @@ pub fn vnetSplitGso(raw: []u8, seg_buf: []u8, ctx: anytype) void {
 
         var off: usize = 0;
         var seg_idx: u16 = 0;
-        while (off < payload.len) : (seg_idx += 1) {
+        while (off < payload.len) : (seg_idx +%= 1) {
             const chunk = @min(gso_size, payload.len - off);
             const is_last = (off + chunk >= payload.len);
             const seg_len = hdr_total + chunk;
@@ -309,7 +309,7 @@ pub fn vnetSplitGso(raw: []u8, seg_buf: []u8, ctx: anytype) void {
 
     if (gso_type == VIRTIO_NET_HDR_GSO_UDP_L4 and proto == 17) {
         const hdr_total = ihl + 8;
-        if (hdr_total > pkt.len or hdr_total + gso_size > seg_buf.len) return;
+        if (hdr_total > pkt.len or hdr_total + gso_size > @min(seg_buf.len, 65535)) return;
         const base_id = std.mem.readInt(u16, pkt[4..6], .big);
         const payload = pkt[hdr_total..];
         if (payload.len == 0) {
@@ -318,7 +318,7 @@ pub fn vnetSplitGso(raw: []u8, seg_buf: []u8, ctx: anytype) void {
         }
         var off: usize = 0;
         var seg_idx: u16 = 0;
-        while (off < payload.len) : (seg_idx += 1) {
+        while (off < payload.len) : (seg_idx +%= 1) {
             const chunk = @min(gso_size, payload.len - off);
             const seg_len = hdr_total + chunk;
             const seg = seg_buf[0..seg_len];
@@ -664,4 +664,24 @@ test "vnetSplitGso: splits TCPv4 GSO super-packet with valid IP/TCP checksums an
     try std.testing.expectEqual(@as(u8, 0x19), col.flags[2]); // ACK | PSH | FIN
     try std.testing.expect(col.ip_ok);
     try std.testing.expect(col.tcp_ok);
+}
+
+fn fuzzVnetSplitGso(_: void, smith: *std.testing.Smith) anyerror!void {
+    // Arbitrary virtio_net_hdr + IPv4/TCP/UDP bytes must never panic, overflow,
+    // or emit segments outside the caller's scratch buffer.
+    var raw: [4096]u8 align(4) = undefined;
+    const n = smith.slice(&raw);
+    const Sink = struct {
+        max_len: usize,
+        pub fn onPacket(self: *const @This(), seg: []const u8) void {
+            std.debug.assert(seg.len <= self.max_len);
+        }
+    };
+    var seg_buf: [4096]u8 = undefined;
+    var sink = Sink{ .max_len = seg_buf.len };
+    vnetSplitGso(raw[0..n], &seg_buf, &sink);
+}
+
+test "fuzz: vnetSplitGso tolerates arbitrary virtio_net_hdr frames (#182)" {
+    try std.testing.fuzz({}, fuzzVnetSplitGso, .{});
 }

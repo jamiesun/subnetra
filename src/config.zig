@@ -1201,3 +1201,25 @@ test "per-peer PSKs derive different link keys (issue #13 AC)" {
     const k3 = crypto.deriveLinkKey(cfg.peers[1].psk, cfg.local_id, cfg.peers[1].id);
     try std.testing.expect(!std.mem.eql(u8, &k2, &k3));
 }
+
+fn fuzzConfigParse(_: void, smith: *std.testing.Smith) anyerror!void {
+    // Arbitrary JSON (or non-JSON) bytes must either produce a valid Config or
+    // fail cleanly without crashing, reading out of bounds, or leaking memory.
+    var buf: [4096]u8 = undefined;
+    const n = smith.slice(&buf);
+    var cfg: Config = undefined;
+    Config.parseInto(std.testing.allocator, buf[0..n], &cfg) catch return;
+    try std.testing.expect(cfg.peer_count <= MAX_PEERS);
+    try std.testing.expect(cfg.listen_port_count >= 1 and cfg.listen_port_count <= MAX_LISTEN_PORTS);
+    try std.testing.expect(cfg.local_tun_mtu >= MTU_MIN and cfg.local_tun_mtu <= MTU_MAX);
+}
+
+test "fuzz: Config.parseInto tolerates arbitrary input (#182)" {
+    try std.testing.fuzz({}, fuzzConfigParse, .{
+        .corpus = &.{
+            "{}",
+            "{\"role\":\"hub\",\"local_id\":1,\"peers\":[]}",
+            "{\"role\":\"spoke\",\"local_id\":2,\"listen_ports\":[18020]}",
+        },
+    });
+}

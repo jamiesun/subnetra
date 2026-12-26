@@ -63,6 +63,11 @@ a hard failure regardless of how "clean" the result looks.
    musl-libc, `ldd` → `not a dynamic executable`, target **≤ 512KB**. **macOS:**
    minimal-dynamic — links **only** `libSystem` (Apple ships no static libc), with
    its own recorded size baseline. The `ldd`-static check is a **Linux-only** gate.
+   Because `ReleaseSmall` and `ReleaseFast` disable Zig runtime safety checks,
+   every bounds, length, and integer-overflow check on untrusted input (wire
+   datagrams, TUN/virtio-net frames, config JSON, UDS commands) must be written
+   explicitly and exercised under `-Doptimize=ReleaseSafe` and continuous
+   `--fuzz` (issue #182).
 7. **Stay test-driven.** Follow the TDD workflow in the PRD. Pure logic must ship
    with tests. `zig build test` must stay green before any commit.
 8. **Stateless, handshake-free transport.** Every datagram is self-describing and

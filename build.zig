@@ -35,12 +35,23 @@ pub fn build(b: *std.Build) void {
     // resolve to ReleaseSmall instead of Debug, while still honoring explicit
     // `-Doptimize=...` and `--release=...` overrides (e.g. `-Doptimize=Debug`
     // for local development).
-    const optimize: std.builtin.OptimizeMode = b.option(
+    const explicit_optimize = b.option(
         std.builtin.OptimizeMode,
         "optimize",
         "Prioritize performance, safety, or binary size",
-    ) orelse switch (b.release_mode) {
+    );
+    const optimize: std.builtin.OptimizeMode = explicit_optimize orelse switch (b.release_mode) {
         .off, .any, .small => .ReleaseSmall,
+        .fast => .ReleaseFast,
+        .safe => .ReleaseSafe,
+    };
+    // Unit tests default to Debug on a bare `zig build test`, but honor an
+    // explicit `-Doptimize=...` / `--release=...` so `zig build test
+    // -Doptimize=ReleaseSafe` (and `--fuzz=...`) actually compiles the core
+    // module under the requested optimize mode instead of falling back to Debug.
+    const test_optimize: std.builtin.OptimizeMode = explicit_optimize orelse switch (b.release_mode) {
+        .off => .Debug,
+        .any, .small => .ReleaseSmall,
         .fast => .ReleaseFast,
         .safe => .ReleaseSafe,
     };
@@ -188,12 +199,37 @@ pub fn build(b: *std.Build) void {
     // plus the two executable root modules.
     const test_step = b.step("test", "Run unit tests");
 
-    const core_tests = b.addTest(.{ .root_module = core });
+    const test_filters = b.option(
+        []const []const u8,
+        "test-filter",
+        "Run only tests whose name contains one of these substrings",
+    ) orelse &.{};
+
+    const core_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = test_optimize,
+    });
+    core_test_mod.addAnonymousImport("protocol_golden", .{
+        .root_source_file = b.path("tests/protocol-vectors.json"),
+    });
+    core_test_mod.addImport("build_options", build_options_mod);
+
+    const core_tests = b.addTest(.{
+        .root_module = core_test_mod,
+        .filters = test_filters,
+    });
     test_step.dependOn(&b.addRunArtifact(core_tests).step);
 
-    const subnetrad_tests = b.addTest(.{ .root_module = subnetrad.root_module });
+    const subnetrad_tests = b.addTest(.{
+        .root_module = subnetrad.root_module,
+        .filters = test_filters,
+    });
     test_step.dependOn(&b.addRunArtifact(subnetrad_tests).step);
 
-    const subnetra_tests = b.addTest(.{ .root_module = subnetra.root_module });
+    const subnetra_tests = b.addTest(.{
+        .root_module = subnetra.root_module,
+        .filters = test_filters,
+    });
     test_step.dependOn(&b.addRunArtifact(subnetra_tests).step);
 }

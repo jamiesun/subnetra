@@ -1329,3 +1329,23 @@ test "client: round-trips a real request() against a served control socket" {
     const reply = try request(path, "policy show\n", &out, 2000);
     try std.testing.expect(std.mem.indexOf(u8, reply, "--dst 172.16.0.0/12 --action forward --target 7") != null);
 }
+
+fn fuzzUdsParseCommand(_: void, smith: *std.testing.Smith) anyerror!void {
+    // Arbitrary control-socket command lines must either parse into a valid
+    // Command or return ParseError without crashing or reading out of bounds.
+    var buf: [512]u8 = undefined;
+    const n = smith.slice(&buf);
+    _ = parseCommand(buf[0..n]) catch return;
+}
+
+test "fuzz: UDS parseCommand tolerates arbitrary lines (#182)" {
+    try std.testing.fuzz({}, fuzzUdsParseCommand, .{
+        .corpus = &.{
+            "status",
+            "status --json",
+            "save",
+            "policy show",
+            "policy add --src 10.0.0.0/8 --dst 192.168.1.0/24 --action forward --target 2",
+        },
+    });
+}

@@ -70,8 +70,9 @@ test "os backends satisfy the reactor interface (comptime)" {
 }
 
 test {
-    // Pull in the batched-UDP module's test blocks (issue #100).
+    // Pull in the batched-UDP and native OS backend test blocks (issues #100, #182).
     _ = @import("udp.zig");
+    _ = backend;
 }
 
 test "native Poller reports a readable fd" {

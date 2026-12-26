@@ -1,0 +1,56 @@
+name: Nightly Fuzz (ReleaseSafe)
+
+on:
+  schedule:
+    # Run daily at 03:00 UTC.
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: "Max fuzz iterations per fuzz test (e.g. 50K, 100K, 500K)"
+        required: false
+        default: "100K"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ZIG_VERSION: "0.16.0"
+  # Pinned upstream SHA256 (x86_64-linux), see https://ziglang.org/download/index.json
+  ZIG_SHA256_X86_64: "70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00"
+
+jobs:
+  fuzz:
+    name: Fuzz tests (ReleaseSafe --fuzz)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Zig ${{ env.ZIG_VERSION }}
+        run: |
+          set -euo pipefail
+          url="https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          curl -fsSL "$url" -o /tmp/zig.tar.xz
+          echo "${ZIG_SHA256_X86_64}  /tmp/zig.tar.xz" | sha256sum -c -
+          sudo mkdir -p /opt/zig
+          sudo tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1
+          sudo ln -s /opt/zig/zig /usr/local/bin/zig
+          zig version
+
+      - name: Run coverage-guided fuzz tests (ReleaseSafe — issue #182)
+        run: |
+          set -euo pipefail
+          iters="${{ inputs.iterations || '100K' }}"
+          for filter in \
+            "fuzz: UDP ingress" \
+            "fuzz: Config.parseInto" \
+            "fuzz: UDS parseCommand" \
+            "fuzz: vnetSplitGso"; do
+            echo "=== Fuzzing [${filter}] (${iters} iterations, ReleaseSafe) ==="
+            zig build test -Doptimize=ReleaseSafe -Dtest-filter="${filter}" --fuzz="${iters}" --summary all
+          done
