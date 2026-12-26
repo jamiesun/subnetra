@@ -1,6 +1,6 @@
 .{
     .name = .subnetra,
-    .version = "0.11.2",
+    .version = "0.11.3",
     .fingerprint = 0xe22f5cecfc381dc8,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{},
