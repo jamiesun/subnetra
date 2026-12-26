@@ -768,10 +768,15 @@ nstat -az | grep -i 'Udp.*Errors'   # RcvbufErrors / InErrors = kernel UDP drops
 netstat -su | grep -i 'receive buffer errors'
 ```
 
-Raise the ceiling **and** the default. subnetra uses the kernel **default** buffer
-(it does not `setsockopt` its own size — same "don't silently override the host"
-stance as routing), so `*_default` is what actually sizes its socket and `*_max`
-is the ceiling:
+On startup, `subnetrad` requests role-appropriate UDP socket buffers best-effort
+(4 MiB RCVBUF/SNDBUF on hubs; 2 MiB RCVBUF and 512 KiB SNDBUF on spokes to avoid
+WAN uplink bufferbloat), preferring Linux `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` while
+`CAP_NET_ADMIN` is still held and falling back to `SO_RCVBUF`/`SO_SNDBUF` on
+unprivileged hosts. It also enables `IP_PMTUDISC_DO` on Linux UDP sockets and
+probes `/dev/net/tun` `IFF_VNET_HDR` + `TUNSETOFFLOAD` (TSO4/USO4) for
+multi-segment GSO/GRO batching, falling back automatically to plain TUN when
+unsupported. On unprivileged hosts or very high-BDP bursts, raise the kernel
+ceilings via sysctl:
 
 ```bash
 sudo tee /etc/sysctl.d/30-subnetra.conf >/dev/null <<'EOF'
@@ -828,11 +833,11 @@ single-host baseline* at the end of this section. Use `iperf3` (a **host** tool 
 never linked into the daemon, iron law #1) and `ping`, then read the daemon's own
 counters.
 
-> **The shipped daemon stays as-is.** `subnetrad` always ships `-O ReleaseSmall`
-> (iron law #6). You measure the deployed binary; you do **not** rebuild it
-> `ReleaseFast` for an end-to-end test. (The `ReleaseFast` build is only for the
-> offline crypto/forward microbenchmarks — `tools/crypto-bench`, and `forward-bench`
-> per #101.)
+> **Choosing a build profile.** Default releases ship `-O ReleaseSmall` (≤ 512 KiB
+> static musl, iron law #6) for constrained routers/containers. Throughput-oriented
+> hubs and Linux hosts can install the stripped `-fast` (`-O ReleaseFast`) or, on
+> Haswell/Zen1+ x86_64 hosts, `-v3-fast` (`-Dcpu=x86_64_v3 -O ReleaseFast`) release
+> archives for AVX2/BMI2 acceleration. Measure the deployed binary as-is.
 
 ### Quick start
 

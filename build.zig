@@ -80,6 +80,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .strip = strip,
+            .single_threaded = true,
             .imports = &.{
                 .{ .name = "subnetra", .module = core },
             },
@@ -96,6 +97,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .strip = strip,
+            .single_threaded = true,
             .imports = &.{
                 .{ .name = "subnetra", .module = core },
             },

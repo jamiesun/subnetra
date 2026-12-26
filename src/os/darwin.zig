@@ -65,6 +65,7 @@ pub const TunError = error{
 pub const TunDevice = struct {
     fd: posix.fd_t,
     name: [IFNAMSIZ]u8,
+    vnet_hdr: bool = false,
 
     /// Create and configure a non-blocking L3 `utun` interface. The kernel
     /// assigns the next free `utunN` (sc_unit = 0) and the resolved name is read

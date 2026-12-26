@@ -99,12 +99,16 @@ pub fn parseKeyId(datagram: []const u8) ?u16 {
 /// WHOLE datagram looks like uniform random bytes to an observer without the PSK.
 /// `wire` must be a complete datagram (header ‖ ciphertext ‖ tag), i.e. at least
 /// `HEADER_LEN + crypto.TAG_LEN` bytes.
-pub fn obfuscateHeader(link_key: crypto.Key, wire: []u8) void {
+pub fn obfuscateHeaderState(state: crypto.HeaderMaskState, wire: []u8) void {
     std.debug.assert(wire.len >= HEADER_LEN + crypto.TAG_LEN);
     const tag = wire[wire.len - crypto.TAG_LEN ..];
     var mask: [HEADER_LEN]u8 = undefined;
-    crypto.headerMask(link_key, tag, &mask);
+    state.mask(tag, &mask);
     for (wire[0..HEADER_LEN], 0..) |*b, i| b.* ^= mask[i];
+}
+
+pub fn obfuscateHeader(link_key: crypto.Key, wire: []u8) void {
+    obfuscateHeaderState(crypto.HeaderMaskState.init(link_key), wire);
 }
 
 /// Reverse `obfuscateHeader` for a candidate sender holding `link_key`. Computes
@@ -119,16 +123,20 @@ pub fn obfuscateHeader(link_key: crypto.Key, wire: []u8) void {
 /// exactly like any other unauthenticated packet. Returns true and mutates `wire`
 /// on a match; returns false and leaves `wire` untouched otherwise. The caller
 /// guarantees `wire.len >= HEADER_LEN + crypto.TAG_LEN`.
-pub fn tryDeobfuscate(link_key: crypto.Key, expect_id: u32, wire: []u8) bool {
+pub fn tryDeobfuscateState(state: crypto.HeaderMaskState, expect_id: u32, wire: []u8) bool {
     std.debug.assert(wire.len >= HEADER_LEN + crypto.TAG_LEN);
     const tag = wire[wire.len - crypto.TAG_LEN ..];
     var mask: [HEADER_LEN]u8 = undefined;
-    crypto.headerMask(link_key, tag, &mask);
+    state.mask(tag, &mask);
     if ((wire[0] ^ mask[0]) != WIRE_VERSION) return false;
     const kid = std.mem.readInt(u16, wire[2..][0..2], .little) ^ std.mem.readInt(u16, mask[2..][0..2], .little);
     if (@as(u32, kid) != expect_id) return false;
     for (wire[0..HEADER_LEN], 0..) |*b, i| b.* ^= mask[i];
     return true;
+}
+
+pub fn tryDeobfuscate(link_key: crypto.Key, expect_id: u32, wire: []u8) bool {
+    return tryDeobfuscateState(crypto.HeaderMaskState.init(link_key), expect_id, wire);
 }
 
 /// Parse, authenticate, then anti-replay check an inbound datagram against the
@@ -215,13 +223,13 @@ pub fn selectMaskedPeer(registry: *peer.PeerRegistry, datagram: []u8, source: ?s
     if (datagram.len < HEADER_LEN + crypto.TAG_LEN) return error.TooShort;
     const hint = if (source) |s| registry.findByAddr(s.addr, s.port) else null;
     if (hint) |p| {
-        if (tryDeobfuscate(p.rx.link_key, p.id, datagram)) return p;
+        if (tryDeobfuscateState(p.rx.obfs, p.id, datagram)) return p;
     }
     if (scans_left.* == 0) return error.ScanBudgetExhausted;
     scans_left.* -= 1;
     for (registry.peers[0..registry.len]) |*p| {
         if (hint == p) continue;
-        if (tryDeobfuscate(p.rx.link_key, p.id, datagram)) return p;
+        if (tryDeobfuscateState(p.rx.obfs, p.id, datagram)) return p;
     }
     return error.UnknownPeer;
 }
@@ -246,7 +254,7 @@ test "masked selection budgets a pending peer and uses a learned address only as
     try std.testing.expect(p.endpoint == null);
     try std.testing.expectEqual(@as(u64, 0), p.rx.epoch);
 
-    p.endpoint = endpoint; // what the reactor would set after authentication
+    registry.learnEndpoint(p, endpoint); // what the reactor would set after authentication
     try std.testing.expectEqual(p, try selectMaskedPeer(&registry, masked[0..n], endpoint, &budget));
     try std.testing.expectEqualSlices(u8, wire[0..n], masked[0..n]);
 }

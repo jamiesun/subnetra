@@ -47,9 +47,10 @@ Options:
       --service        Also install the (disabled) systemd/launchd service unit.
       --no-service     Do not install a service unit (skip the prompt).
       --fast           Install the ReleaseFast (throughput-optimized) build instead of ReleaseSmall.
+      --v3-fast        Install the x86_64_v3 (AVX2/BMI2) ReleaseFast build (Linux amd64 only).
   -h, --help           Show this help and exit.
 
-Environment overrides: SUBNETRA_INSTALL_DIR, SUBNETRA_VERSION, SUBNETRA_PROFILE=small|fast,
+Environment overrides: SUBNETRA_INSTALL_DIR, SUBNETRA_VERSION, SUBNETRA_PROFILE=small|fast|v3-fast,
                        SUBNETRA_SERVICE=1, SUBNETRA_UNIT_DIR, ASSUME_YES=1, NO_COLOR=1
 EOF
 }
@@ -65,6 +66,7 @@ while [ $# -gt 0 ]; do
     --service)      WANT_SERVICE=1 ;;
     --no-service)   WANT_SERVICE=0 ;;
     --fast)         PROFILE=fast ;;
+    --v3-fast)      PROFILE=v3-fast ;;
     --small)        PROFILE=small ;;
     -h|--help)      usage; exit 0 ;;
     *)              err "unknown option: $1 (try --help)" ;;
@@ -105,9 +107,13 @@ if [ -z "$VERSION" ]; then
 fi
 
 case "$PROFILE" in
-  small) ASSET="subnetra-${VERSION}-${OS}-${ARCH}.tar.gz" ;;
-  fast)  ASSET="subnetra-${VERSION}-${OS}-${ARCH}-fast.tar.gz" ;;
-  *)     err "unknown profile: $PROFILE (expected small or fast)" ;;
+  small)   ASSET="subnetra-${VERSION}-${OS}-${ARCH}.tar.gz" ;;
+  fast)    ASSET="subnetra-${VERSION}-${OS}-${ARCH}-fast.tar.gz" ;;
+  v3-fast)
+    [ "$OS" = linux ] && [ "$ARCH" = amd64 ] || err "--v3-fast is only available on linux/amd64"
+    ASSET="subnetra-${VERSION}-linux-amd64-v3-fast.tar.gz"
+    ;;
+  *)       err "unknown profile: $PROFILE (expected small, fast, or v3-fast)" ;;
 esac
 DL="https://github.com/$REPO/releases/download/${VERSION}"
 
@@ -198,7 +204,7 @@ info "Checksum verified."
 
 # ---------- extract ----------
 tar -xzf "$TMP/$ASSET" -C "$TMP" || err "failed to extract ${ASSET}"
-SRC="$TMP/subnetra-${VERSION}-${OS}-${ARCH}"
+SRC="$TMP/${ASSET%.tar.gz}"
 [ -f "$SRC/subnetrad" ] && [ -f "$SRC/subnetra" ] || err "unexpected archive layout (binaries missing)"
 if [ "$OS" = macos ]; then
   xattr -d com.apple.quarantine "$SRC/subnetrad" "$SRC/subnetra" 2>/dev/null || true

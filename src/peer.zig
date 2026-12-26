@@ -30,29 +30,30 @@ pub const LOCAL_TARGET: u32 = 0;
 pub const Peer = struct {
     slot: usize = 0,
     id: u32,
-    /// Configured or learned return address. null means a hub peer is waiting
-    /// for its first valid packet, not a matchable placeholder sockaddr.
-    endpoint: ?sys.sockaddr.in,
-    allowed_src: config.Cidr,
-    /// Transmit session: epoch-bound key + monotonic counter (issue #14).
-    tx: crypto.TxSession,
-    /// Receive session: forward-only epoch + per-session anti-replay window.
-    rx: crypto.RxSession,
-    /// Wall-clock ns of the last authenticated datagram from this peer (issue
-    /// #34). Observability only (`subnetra status`); never drives protocol logic.
-    last_seen_wall_ns: u64 = 0,
-    /// Optional human-readable label for this peer (observability only). Resident
-    /// in a fixed-capacity buffer (no heap); `name_len == 0` means unset. METADATA
-    /// ONLY: the data plane never reads it and it is never an identity/auth/routing
-    /// input — key derivation, the wire `key_id`, and peer matching all stay keyed
-    /// on the numeric `id` (iron law #5).
-    name: [config.MAX_PEER_NAME_LEN]u8 = undefined,
-    name_len: usize = 0,
     /// Index (into the reactor's `udp_fds`) of the local UDP socket this peer was
     /// last heard on. Egress to this peer goes back out THAT socket so the source
     /// port matches the NAT pinhole / cone the peer expects (multi-port listening).
     /// Defaults to 0 (the primary socket) until the first authenticated datagram.
     rx_fd_index: usize = 0,
+    /// Configured or learned return address. null means a hub peer is waiting
+    /// for its first valid packet, not a matchable placeholder sockaddr.
+    endpoint: ?sys.sockaddr.in,
+    allowed_src: config.Cidr,
+    /// Wall-clock ns of the last authenticated datagram from this peer (issue
+    /// #34). Observability only (`subnetra status`); never drives protocol logic.
+    last_seen_wall_ns: u64 = 0,
+    /// Transmit session: epoch-bound key + monotonic counter (issue #14).
+    tx: crypto.TxSession,
+    /// Receive session: forward-only epoch + per-session anti-replay window.
+    rx: crypto.RxSession,
+    /// Optional human-readable label for this peer (observability only). Kept
+    /// trailing after hot data-plane fields so it does not pollute hot cache lines.
+    /// Resident in a fixed-capacity buffer (no heap); `name_len == 0` means unset.
+    /// METADATA ONLY: the data plane never reads it and it is never an
+    /// identity/auth/routing input — key derivation, the wire `key_id`, and peer
+    /// matching all stay keyed on the numeric `id` (iron law #5).
+    name: [config.MAX_PEER_NAME_LEN]u8 = undefined,
+    name_len: usize = 0,
 
     /// The peer's configured name as a slice (empty when unset).
     pub fn nameSlice(self: *const Peer) []const u8 {
@@ -120,13 +121,22 @@ pub fn bootEpoch() RegistryError!u64 {
 /// Fixed-capacity peer table. Pointers returned by `add`/`findById`/`findByAddr`
 /// are stable for the lifetime of the registry (the backing array never moves).
 pub const PeerRegistry = struct {
+    /// Power-of-two index capacity >= 2 * MAX_PEERS so hash indexing is a single
+    /// bitmask (never an integer division) even for non-power-of-two `-Dmax-peers`.
+    const INDEX_CAP: usize = std.math.ceilPowerOfTwoAssert(usize, MAX_PEERS * 2);
+
     role: config.Role = .manual,
     lans: config.Lans = .{},
     peers: [MAX_PEERS]Peer = undefined,
+    /// Dense SoA mirror of each peer's packed `(addr, port)` endpoint (`0` when
+    /// pending/unknown). At 128 peers this is 1 KiB (16 cache lines), so even a
+    /// hint-table collision fallback stays completely L1d-resident instead of
+    /// striding across 34 KiB of full `Peer` structs.
+    endpoints: [MAX_PEERS]u64 = @splat(0),
     // One-based slots keep these indexes valid when the registry is moved.
     // IDs are immutable. Endpoint hints may collide or become stale on roaming.
-    ids: [MAX_PEERS * 2]u8 = @splat(0),
-    hints: [MAX_PEERS * 2]u8 = @splat(0),
+    ids: [INDEX_CAP]u8 = @splat(0),
+    hints: [INDEX_CAP]u8 = @splat(0),
     len: usize = 0,
     local_id: u32,
 
@@ -183,15 +193,19 @@ pub const PeerRegistry = struct {
         };
         self.len += 1;
         self.ids[pos] = @intCast(self.len);
-        if (endpoint) |ep| self.hints[hintIndex(ep.addr, ep.port)] = @intCast(self.len);
+        if (endpoint) |ep| {
+            const packed_ep = packEndpoint(ep.addr, ep.port);
+            self.endpoints[p.slot] = packed_ep;
+            self.hints[hintIndex(packed_ep)] = @intCast(self.len);
+        }
         return p;
     }
 
     // Append-only and at most half full, so every probe terminates.
     fn idPosition(self: *const PeerRegistry, id: u32) usize {
-        var pos: usize = id % self.ids.len;
+        var pos: usize = @as(usize, id) & (INDEX_CAP - 1);
         while (self.ids[pos] != 0 and self.peers[self.ids[pos] - 1].id != id) {
-            pos = (pos + 1) % self.ids.len;
+            pos = (pos + 1) & (INDEX_CAP - 1);
         }
         return pos;
     }
@@ -201,36 +215,40 @@ pub const PeerRegistry = struct {
         return if (slot == 0) null else &self.peers[slot - 1];
     }
 
-    fn hintIndex(addr: u32, port: u16) usize {
-        const hash = std.mem.bigToNative(u32, addr) ^ std.mem.bigToNative(u16, port);
-        return hash % (MAX_PEERS * 2);
+    inline fn packEndpoint(addr: u32, port: u16) u64 {
+        return (@as(u64, addr) << 16) | @as(u64, port);
+    }
+
+    inline fn hintIndex(packed_ep: u64) usize {
+        const h = (packed_ep *% 0x9E3779B97F4A7C15) >> 48;
+        return @as(usize, @intCast(h)) & (INDEX_CAP - 1);
     }
 
     pub fn learnEndpoint(self: *PeerRegistry, p: *Peer, ep: sys.sockaddr.in) void {
         p.endpoint = ep;
+        const packed_ep = packEndpoint(ep.addr, ep.port);
+        self.endpoints[p.slot] = packed_ep;
         // Preserve the first-slot hint when two learned endpoints coincide.
-        const first = self.scanAddr(ep.addr, ep.port).?;
-        self.hints[hintIndex(ep.addr, ep.port)] = @intCast(first.slot + 1);
+        const first = self.scanAddr(packed_ep).?;
+        self.hints[hintIndex(packed_ep)] = @intCast(first.slot + 1);
     }
 
     /// Look up a known UDP endpoint (network byte order). Used to reject
     /// duplicate seeds and as a masked-header key-trial hint, not for auth.
     pub fn findByAddr(self: *PeerRegistry, addr: u32, port: u16) ?*Peer {
-        const slot = self.hints[hintIndex(addr, port)];
-        if (slot != 0) {
-            const p = &self.peers[slot - 1];
-            if (p.endpoint) |ep| {
-                if (ep.addr == addr and ep.port == port) return p;
-            }
+        const packed_ep = packEndpoint(addr, port);
+        if (packed_ep == 0) return null;
+        const slot = self.hints[hintIndex(packed_ep)];
+        if (slot != 0 and self.endpoints[slot - 1] == packed_ep) {
+            return &self.peers[slot - 1];
         }
-        return self.scanAddr(addr, port);
+        return self.scanAddr(packed_ep);
     }
 
-    fn scanAddr(self: *PeerRegistry, addr: u32, port: u16) ?*Peer {
+    fn scanAddr(self: *PeerRegistry, packed_ep: u64) ?*Peer {
         var i: usize = 0;
         while (i < self.len) : (i += 1) {
-            const ep = self.peers[i].endpoint orelse continue;
-            if (ep.addr == addr and ep.port == port) {
+            if (self.endpoints[i] == packed_ep) {
                 return &self.peers[i];
             }
         }

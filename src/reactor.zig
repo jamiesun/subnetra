@@ -88,6 +88,26 @@ pub fn egress(mode: EgressMode, pkt: []const u8) EgressError!void {
     }
 }
 
+/// Maximum number of `recvmmsg` batches (or equivalent TUN packets) drained per
+/// fd per reactor tick before yielding back to `poller.wait(..., 0)`. Prevents
+/// a saturated UDP socket from starving the control socket (`subnetra status`),
+/// sibling listen ports, TUN, or spoke keepalive under `EPOLLET`.
+pub const MAX_DRAIN_BATCHES: usize = 16;
+
+/// Extract both IPv4 source and destination addresses (host byte order) in one
+/// header validation pass. Returns `null` for non-IPv4 or truncated packets.
+inline fn ipv4SrcDst(pkt: []const u8) ?struct { src: u32, dst: u32 } {
+    if (pkt.len < 20) return null;
+    if ((pkt[0] >> 4) != 4) return null;
+    const ihl = pkt[0] & 0x0f;
+    if (ihl < 5) return null;
+    if (pkt.len < @as(usize, ihl) * 4) return null;
+    return .{
+        .src = std.mem.readInt(u32, pkt[12..][0..4], .big),
+        .dst = std.mem.readInt(u32, pkt[16..][0..4], .big),
+    };
+}
+
 /// Extract the IPv4 destination address (host byte order) after validating the
 /// header. Returns `null` for anything that is not a well-formed IPv4 packet.
 /// `pub` so out-of-tree benchmarks (tools/forward-bench.zig, issue #101) can
@@ -178,8 +198,15 @@ pub const Reactor = struct {
     /// it refills at the top of every drain (see `OBFS_SCAN_BUDGET`), so the
     /// steady state is unaffected and only a flood hits the ceiling.
     obfs_scan_budget: u32 = OBFS_SCAN_BUDGET,
+    /// True when `tun_fd` was opened with Linux `IFF_VNET_HDR` + `TUNSETOFFLOAD`
+    /// so TUN reads/writes carry a 10-byte `VirtioNetHdr` for GSO/GRO batching.
+    tun_vnet_hdr: bool = false,
     rx: [BUF_LEN]u8 = undefined,
     tx: [BUF_LEN]u8 = undefined,
+    /// Resident Linux `IFF_VNET_HDR` GSO read buffer and TCPv4 GRO write coalescer.
+    /// Zero-sized on non-Linux targets (comptime-eliminated).
+    vnet_rx: if (builtin.os.tag == .linux) [os.backend.VNET_BUF_LEN]u8 else void align(if (builtin.os.tag == .linux) 4 else 1) = if (builtin.os.tag == .linux) undefined else {},
+    vnet_gro: if (builtin.os.tag == .linux) os.backend.VnetGro else void = if (builtin.os.tag == .linux) .{} else {},
     /// Batched UDP datagram I/O (issue #100). Inbound datagrams are drained in
     /// groups with one `recvmmsg`, and relays/forwards are coalesced with one
     /// `sendmmsg` (macOS loops single recvfrom/sendto behind the same surface).
@@ -187,6 +214,37 @@ pub const Reactor = struct {
     /// inbound datagram is decoded into `tx`, then re-sealed into one of the
     /// batch's own output buffers before forwarding, so the two never alias.
     udp: os.UdpBatch = .{},
+
+    /// Initialize a `Reactor` in place at a stable address so startup avoids
+    /// copying the ~140 KiB resident packet buffers by value.
+    pub fn initInPlace(
+        self: *Reactor,
+        tun_fd: sys.fd_t,
+        udp_fd: sys.fd_t,
+        control: ?*uds.Control,
+        active: *policy.ActiveTree,
+        registry: *peer.PeerRegistry,
+    ) void {
+        self.tun_fd = tun_fd;
+        self.udp_fds[0] = udp_fd;
+        self.udp_fd_count = 1;
+        self.control = control;
+        self.active = active;
+        self.mode = .raw_direct;
+        self.registry = registry;
+        self.counters = null;
+        self.keepalive_ns = 0;
+        self.keepalive_peer_id = 0;
+        self.keepalive_due_ns = 0;
+        self.keepalive_prng = std.Random.DefaultPrng.init(0);
+        self.obfuscate = false;
+        self.obfs_scan_budget = OBFS_SCAN_BUDGET;
+        self.tun_vnet_hdr = false;
+        self.udp = .{};
+        if (comptime builtin.os.tag == .linux) {
+            self.vnet_gro = .{};
+        }
+    }
 
     /// Construct a reactor with its FIRST (primary) UDP socket. Additional listen
     /// sockets are appended by `addListenFd` before `run`. Keeping the single-fd
@@ -273,12 +331,14 @@ pub const Reactor = struct {
         if (self.keepalive_ns != 0) self.keepalive_due_ns = self.nextKeepaliveDueNs(monoNs());
 
         var ready: [16]sys.fd_t = undefined;
+        var pending_tun: bool = false;
+        var pending_udp_mask: u16 = 0;
         while (true) {
             // Emit a due keepalive, then derive the poll timeout from the next
             // deadline. Driven purely by the poll timeout in this single loop —
             // no threads, no timerfd, no second OS branch (issue #96). When
             // keepalive is disabled (hub), skip the monotonic clock read.
-            const timeout_ms: i32 = if (self.keepalive_ns != 0) blk: {
+            var timeout_ms: i32 = if (self.keepalive_ns != 0) blk: {
                 const now = monoNs();
                 if (now >= self.keepalive_due_ns) {
                     self.sendKeepalive();
@@ -286,16 +346,34 @@ pub const Reactor = struct {
                 }
                 break :blk self.keepaliveTimeoutMs(now);
             } else -1;
+            // If any fd hit its per-tick drain cap, poll non-blockingly so we
+            // service control/sibling fds without losing EPOLLET readiness.
+            if (pending_tun or pending_udp_mask != 0) timeout_ms = 0;
+
             const n = try poller.wait(&ready, timeout_ms);
             var i: usize = 0;
             while (i < n) : (i += 1) {
                 const fd = ready[i];
                 if (fd == self.tun_fd) {
-                    self.pumpTunToUdp();
+                    pending_tun = true;
                 } else if (self.udpIndexOf(fd)) |idx| {
-                    self.pumpUdpIngress(fd, idx);
+                    pending_udp_mask |= (@as(u16, 1) << @intCast(idx));
                 } else if (self.control != null and fd == self.control.?.fd) {
                     self.control.?.handle();
+                }
+            }
+            if (pending_tun) {
+                pending_tun = self.pumpTunToUdpBounded(MAX_DRAIN_BATCHES * os.UdpBatch.N);
+            }
+            if (pending_udp_mask != 0) {
+                var fi: usize = 0;
+                while (fi < self.udp_fd_count) : (fi += 1) {
+                    const bit = @as(u16, 1) << @intCast(fi);
+                    if (pending_udp_mask & bit != 0) {
+                        if (!self.pumpUdpIngressBounded(self.udp_fds[fi], fi, MAX_DRAIN_BATCHES)) {
+                            pending_udp_mask &= ~bit;
+                        }
+                    }
                 }
             }
         }
@@ -335,7 +413,7 @@ pub const Reactor = struct {
         const hub = self.registry.findById(self.keepalive_peer_id) orelse return;
         const endpoint = hub.endpoint orelse return;
         const wire_len = wire_v1.encodeKeepalive(&hub.tx, self.localKeyId(), &self.tx);
-        if (self.obfuscate) wire_v1.obfuscateHeader(hub.tx.link_key, self.tx[0..wire_len]);
+        if (self.obfuscate) wire_v1.obfuscateHeaderState(hub.tx.obfs, self.tx[0..wire_len]);
         // Leave by the socket the hub was last heard on so the keepalive refreshes
         // the SAME NAT pinhole the data path uses (cold-start uses the primary).
         if (self.sendTo(self.udp_fds[hub.rx_fd_index], endpoint, self.tx[0..wire_len])) self.cInc("keepalive_tx");
@@ -355,73 +433,135 @@ pub const Reactor = struct {
     /// LOCAL target (would loop to self), or an unknown target are dropped.
     /// Loops until EAGAIN.
     pub fn pumpTunToUdp(self: *Reactor) void {
+        _ = self.pumpTunToUdpBounded(std.math.maxInt(usize));
+    }
+
+    fn forwardTunPacket(self: *Reactor, pkt: []const u8) void {
+        self.cInc("tun_rx_packets");
+        self.cAdd("tun_rx_bytes", @intCast(pkt.len));
+
+        const dst = ipv4Dst(pkt) orelse {
+            self.cInc("drop_tun_not_ipv4");
+            return; // non-IPv4/malformed -> drop
+        };
+        const entry = self.active.load().match(dst) orelse {
+            self.cInc("drop_tun_no_route");
+            return; // no route -> drop
+        };
+        if (entry.action == .drop or self.registry.role == .routed_hub) {
+            self.cInc("drop_tun_drop_rule");
+            return;
+        }
+        if (entry.target == peer.LOCAL_TARGET) {
+            self.cInc("drop_tun_local_loop");
+            return; // local-origin to local -> drop
+        }
+        const dst_peer = self.registry.findById(entry.target) orelse {
+            self.cInc("drop_tun_unknown_target");
+            return; // unknown target
+        };
+        if (pkt.len > wire_v1.MAX_PLAINTEXT) {
+            self.cInc("drop_tun_oversized");
+            return; // oversized -> drop
+        }
+        egress(self.mode, pkt) catch {
+            self.cInc("drop_tun_egress_err");
+            return; // v2 modes not yet shipped -> drop
+        };
+
+        // Seal into the next coalesced egress slot; the flush below pushes the
+        // whole drain with one sendmmsg (issue #100). Counters are attributed
+        // per slot at flush time (so a short send is still counted honestly).
+        self.stageEgress(dst_peer, pkt, TAG_TUN_FWD);
+    }
+
+    fn pumpTunToUdpBounded(self: *Reactor, max_packets: usize) bool {
+        var count: usize = 0;
+        var hit_cap = false;
+        if (comptime builtin.os.tag == .linux) {
+            if (self.tun_vnet_hdr) {
+                const Ctx = struct {
+                    r: *Reactor,
+                    cnt: *usize,
+                    pub fn onPacket(c: *@This(), seg: []const u8) void {
+                        c.cnt.* += 1;
+                        c.r.forwardTunPacket(seg);
+                    }
+                };
+                var ctx = Ctx{ .r = self, .cnt = &count };
+                while (true) {
+                    if (count >= max_packets) {
+                        hit_cap = true;
+                        break;
+                    }
+                    const raw = os.tunRead(self.tun_fd, &self.vnet_rx) orelse break;
+                    os.backend.vnetSplitGso(raw, &self.rx, &ctx);
+                }
+                self.flushEgress();
+                return hit_cap;
+            }
+        }
         while (true) {
+            if (count >= max_packets) {
+                hit_cap = true;
+                break;
+            }
             const pkt = os.tunRead(self.tun_fd, &self.rx) orelse break;
-            self.cInc("tun_rx_packets");
-            self.cAdd("tun_rx_bytes", @intCast(pkt.len));
-
-            const dst = ipv4Dst(pkt) orelse {
-                self.cInc("drop_tun_not_ipv4");
-                continue; // non-IPv4/malformed -> drop
-            };
-            const entry = self.active.load().match(dst) orelse {
-                self.cInc("drop_tun_no_route");
-                continue; // no route -> drop
-            };
-            if (entry.action == .drop or self.registry.role == .routed_hub) {
-                self.cInc("drop_tun_drop_rule");
-                continue;
-            }
-            if (entry.target == peer.LOCAL_TARGET) {
-                self.cInc("drop_tun_local_loop");
-                continue; // local-origin to local -> drop
-            }
-            const dst_peer = self.registry.findById(entry.target) orelse {
-                self.cInc("drop_tun_unknown_target");
-                continue; // unknown target
-            };
-            if (pkt.len > wire_v1.MAX_PLAINTEXT) {
-                self.cInc("drop_tun_oversized");
-                continue; // oversized -> drop
-            }
-            egress(self.mode, pkt) catch {
-                self.cInc("drop_tun_egress_err");
-                continue; // v2 modes not yet shipped -> drop
-            };
-
-            // Seal into the next coalesced egress slot; the flush below pushes the
-            // whole drain with one sendmmsg (issue #100). Counters are attributed
-            // per slot at flush time (so a short send is still counted honestly).
-            self.stageEgress(dst_peer, pkt, TAG_TUN_FWD);
+            count += 1;
+            self.forwardTunPacket(pkt);
         }
         self.flushEgress();
+        return hit_cap;
     }
 
     /// Drain the UDP socket until EAGAIN. On Linux each `recvmmsg` pulls up to
     /// `UdpBatch.N` datagrams, which are authenticated and routed individually;
     /// egress is coalesced into `sendmmsg` batches.
     pub fn pumpUdpIngress(self: *Reactor, fd: sys.fd_t, fd_index: usize) void {
+        _ = self.pumpUdpIngressBounded(fd, fd_index, std.math.maxInt(usize));
+    }
+
+    fn pumpUdpIngressBounded(self: *Reactor, fd: sys.fd_t, fd_index: usize, max_batches: usize) bool {
         // Refill the obfuscation full-scan budget (issue #174): each drain may
         // spend at most OBFS_SCAN_BUDGET full-registry key trials on datagrams
         // whose source endpoint matches no peer, capping the unauthenticated CPU
         // an off-path spoofed-source flood can extract from this single thread.
         self.obfs_scan_budget = OBFS_SCAN_BUDGET;
+        // Sample the coarse observability wall clock once per drain tick rather
+        // than per packet or per recvmmsg iteration.
+        var drain_wall_ns: u64 = 0;
+        var batches: usize = 0;
+        var hit_cap = false;
         while (true) {
+            if (batches >= max_batches) {
+                hit_cap = true;
+                break;
+            }
             const got = self.udp.recv(fd);
             if (got == 0) break; // EAGAIN / drained -> done this tick
-            // Sample the observability wall clock once per received batch
-            // rather than per packet so high-PPS hubs avoid per-packet clock
-            // overhead while keeping `last_seen_wall_ns` accurate to the tick.
-            const batch_wall_ns = wallNs();
+            if (batches == 0) drain_wall_ns = wallNs();
+            batches += 1;
             var i: usize = 0;
             while (i < got) : (i += 1) {
                 const dgram = self.udp.datagram(i);
                 self.cInc("udp_rx_packets");
                 self.cAdd("udp_rx_bytes", @intCast(dgram.len));
-                self.processIngressAt(dgram, self.udp.source(i), fd_index, batch_wall_ns);
+                self.processIngressAt(dgram, self.udp.source(i), fd_index, drain_wall_ns);
+            }
+        }
+        if (comptime builtin.os.tag == .linux) {
+            if (self.tun_vnet_hdr) {
+                const st = self.vnet_gro.flush(self.tun_fd);
+                if (st.packets > 0) {
+                    self.cAdd("tun_tx_packets", st.packets);
+                    self.cAdd("tun_tx_bytes", st.bytes);
+                } else if (!st.ok) {
+                    self.cInc("drop_udp_send_err");
+                }
             }
         }
         self.flushEgress();
+        return hit_cap;
     }
 
     /// Authenticate, anti-replay, inner-source-bind, and route ONE inbound
@@ -462,12 +602,13 @@ pub const Reactor = struct {
         }
         const pkt = self.tx[0..plen];
 
-        // Inner-source binding: the decoded source IP must belong to the source
-        // peer's allowed prefix (anti-spoofing).
-        const isrc = ipv4Src(pkt) orelse {
+        // Inner-source binding + destination extraction in a single IPv4
+        // header validation pass (anti-spoofing).
+        const addrs = ipv4SrcDst(pkt) orelse {
             self.cInc("drop_udp_not_ipv4");
             return;
         };
+        const isrc = addrs.src;
         if (!self.registry.owns(src_peer, isrc)) {
             self.cInc("drop_udp_spoof");
             return;
@@ -479,10 +620,7 @@ pub const Reactor = struct {
         // check, so a replayed/forged/spoofed packet can never move the endpoint.
         self.learnReturnPath(src_peer, src, fd_index, now_wall_ns);
 
-        const dst = ipv4Dst(pkt) orelse {
-            self.cInc("drop_udp_not_ipv4");
-            return;
-        };
+        const dst = addrs.dst;
         const entry = self.active.load().match(dst) orelse {
             self.cInc("drop_udp_no_route");
             return; // no route -> drop
@@ -493,6 +631,17 @@ pub const Reactor = struct {
         }
 
         if (entry.target == peer.LOCAL_TARGET) {
+            if (comptime builtin.os.tag == .linux) {
+                if (self.tun_vnet_hdr) {
+                    const st = self.vnet_gro.push(self.tun_fd, pkt);
+                    if (st.packets > 0) {
+                        self.cAdd("tun_tx_packets", st.packets);
+                        self.cAdd("tun_tx_bytes", st.bytes);
+                    }
+                    if (!st.ok) self.cInc("drop_udp_send_err");
+                    return;
+                }
+            }
             if (self.writeTun(pkt)) {
                 self.cInc("tun_tx_packets");
                 self.cAdd("tun_tx_bytes", @intCast(plen));
@@ -545,7 +694,7 @@ pub const Reactor = struct {
         // Mask the cleartext header before it leaves the box so the wire shows no
         // fixed protocol fingerprint; the de-mask key is this link's tx key, which
         // the receiver mirrors as its rx key for us.
-        if (self.obfuscate) wire_v1.obfuscateHeader(dst_peer.tx.link_key, buf[0..wire_len]);
+        if (self.obfuscate) wire_v1.obfuscateHeaderState(dst_peer.tx.obfs, buf[0..wire_len]);
         // Egress out the socket this peer was last heard on (NAT-correct return
         // path); cold-start before any rx defaults to the primary socket (index 0).
         self.udp.commitOut(wire_len, endpoint, self.udp_fds[dst_peer.rx_fd_index], tag);
@@ -558,10 +707,10 @@ pub const Reactor = struct {
     fn flushEgress(self: *Reactor) void {
         const n = self.udp.pending();
         if (n == 0) return;
-        const sent = self.udp.flush();
+        _ = self.udp.flush();
         var i: usize = 0;
         while (i < n) : (i += 1) {
-            const ok = i < sent;
+            const ok = self.udp.wasSent(i);
             if (self.udp.tagAt(i) == TAG_RELAY) {
                 if (ok) {
                     self.cInc("relay_packets");
@@ -634,7 +783,8 @@ pub const Reactor = struct {
 fn wallNs() u64 {
     if (builtin.os.tag != .linux) return 0;
     var ts: sys.timespec = undefined;
-    if (sys.errno(sys.clock_gettime(sys.CLOCK.REALTIME, &ts)) != .SUCCESS) return 0;
+    const clk = std.os.linux.CLOCK.REALTIME_COARSE;
+    if (sys.errno(sys.clock_gettime(clk, &ts)) != .SUCCESS) return 0;
     if (ts.sec < 0) return 0;
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }

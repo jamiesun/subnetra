@@ -197,6 +197,40 @@ jobs:
           tar -C dist -czf "dist/${stage_fast}.tar.gz" "$stage_fast"
           rm -rf "dist/$stage_fast"
 
+      - name: Cross-build x86_64_v3 AVX2/BMI2 static musl binaries (ReleaseFast)
+        if: matrix.arch == 'amd64'
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME}"
+          zig build -Dtarget=x86_64-linux-musl -Dcpu=x86_64_v3 -Doptimize=ReleaseFast
+          for bin in subnetrad subnetra; do
+            path="zig-out/bin/${bin}"
+            if readelf -d "$path" 2>/dev/null | grep -q NEEDED; then
+              echo "ERROR: ${path} (amd64-v3, fast) is dynamically linked" >&2
+              exit 1
+            fi
+            echo "${bin} (amd64-v3, fast): $(stat -c%s "$path") bytes"
+          done
+          stage="subnetra-${version}-linux-amd64-v3-fast"
+          mkdir -p "dist/$stage"
+          cp zig-out/bin/subnetrad zig-out/bin/subnetra "dist/$stage/"
+          cp config.example.json README.md LICENSE "dist/$stage/"
+          cp deploy/subnetrad.service "dist/$stage/"
+          tar -C dist -czf "dist/${stage}.tar.gz" "$stage"
+          rm -rf "dist/$stage"
+
+          stage128="subnetra-${version}-linux-amd64-hub128-v3-fast"
+          zig build install tool:config-gen tool:config-lint -Dmax-peers=128 \
+            -Dtarget=x86_64-linux-musl -Dcpu=x86_64_v3 -Doptimize=ReleaseFast --prefix "dist/$stage128"
+          for bin in "dist/$stage128"/{bin,tools}/*; do
+            echo "$(basename "$bin") (amd64-v3, hub128-fast): $(stat -c%s "$bin") bytes"
+            if readelf -l "$bin" | grep -q INTERP; then exit 1; fi
+          done
+          cp README.md LICENSE docs-site/en/src/configuration/routed-sites.md "dist/$stage128/"
+          tar -C dist -czf "dist/${stage128}.tar.gz" "$stage128"
+          rm -rf "dist/$stage128"
+          ls -l dist
+
       - name: Upload artifact
         uses: actions/upload-artifact@v5
         with:

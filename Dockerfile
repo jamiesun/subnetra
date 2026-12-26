@@ -79,6 +79,9 @@ COPY config.example.json ./
 # Genuine ARMv5 has no hardware atomics; src/atomic_shim.zig supplies the
 # single-threaded __sync_* builtins (safe under iron law #3) so the v5 image runs
 # on real ARMv5TE hardware, not just v6+.
+ARG OPTIMIZE=ReleaseSmall
+ARG ZIG_CPU_OVERRIDE=
+
 RUN set -eux; \
     case "${TARGETARCH}/${TARGETVARIANT}" in \
         amd64/*)   ZIG_TARGET=x86_64-linux-musl;    ZIG_CPU= ;; \
@@ -87,7 +90,8 @@ RUN set -eux; \
         arm/v5)    ZIG_TARGET=arm-linux-musleabi;   ZIG_CPU="-Dcpu=arm926ej_s" ;; \
         *) echo "unsupported TARGETARCH=${TARGETARCH} TARGETVARIANT=${TARGETVARIANT}" >&2; exit 1 ;; \
     esac; \
-    zig build -Dtarget="${ZIG_TARGET}" ${ZIG_CPU} -Doptimize=ReleaseSmall
+    if [ -n "${ZIG_CPU_OVERRIDE}" ]; then ZIG_CPU="-Dcpu=${ZIG_CPU_OVERRIDE}"; fi; \
+    zig build -Dtarget="${ZIG_TARGET}" ${ZIG_CPU} -Doptimize="${OPTIMIZE}"
 
 # --- final stage: runtime base + the static binaries -------------------------
 # $RUNTIME_BASE defaults to busybox:1.37.0-musl (shell + core utils on

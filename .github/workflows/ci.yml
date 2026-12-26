@@ -39,8 +39,11 @@ jobs:
           sudo ln -s /opt/zig/zig /usr/local/bin/zig
           zig version
 
-      - name: zig build test
+      - name: zig build test (Debug)
         run: zig build test --summary all
+
+      - name: zig build test (ReleaseSafe — issue #182)
+        run: zig build test -Doptimize=ReleaseSafe --summary all
 
       - name: zig build tools-test
         run: zig build tools-test --summary all
@@ -74,8 +77,11 @@ jobs:
           sudo ln -s /opt/zig/zig /usr/local/bin/zig
           zig version
 
-      - name: zig build test
+      - name: zig build test (Debug)
         run: zig build test --summary all
+
+      - name: zig build test (ReleaseSafe — issue #182)
+        run: zig build test -Doptimize=ReleaseSafe --summary all
 
       - name: zig build tools-test
         run: zig build tools-test --summary all

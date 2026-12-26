@@ -6,7 +6,9 @@
 //! - Receiver-side sliding window (64-bit bitmap) anti-replay
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Aead = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
+const Poly1305 = std.crypto.onetimeauth.Poly1305;
 
 pub const KEY_LEN = Aead.key_length; // 32
 pub const TAG_LEN = Aead.tag_length; // 16
@@ -66,16 +68,105 @@ pub fn nonceFromSeq(seq: u64) [NONCE_LEN]u8 {
 /// PSK. The `tag` rides the wire in the clear (the body is already
 /// pseudorandom), so a receiver that shares the link key recovers the pad — and
 /// thus the header — before authentication.
+/// Precomputed Blake2b-256 keyed Block-0 midstate for `headerMask`.
+///
+/// Keyed Blake2b-256 hashes two 128-byte blocks for every 32-byte input
+/// (`"subnetra-v1-obfs" || tag`): Block 0 is `link_key || 0^96` (constant for
+/// the daemon's lifetime) and Block 1 is the 32-byte message. Caching the
+/// 64-byte state `h` right after compressing Block 0 halves the Blake2b
+/// compression count on every egress/ingress packet and every peer trial in
+/// the obfuscation fallback sweep while producing bit-identical output.
+pub const HeaderMaskState = struct {
+    const iv = [8]u64{
+        0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+        0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
+    };
+    const sigma = [12][16]u8{
+        .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 },
+        .{ 14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3 },
+        .{ 11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4 },
+        .{ 7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8 },
+        .{ 9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13 },
+        .{ 2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9 },
+        .{ 12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11 },
+        .{ 13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10 },
+        .{ 6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5 },
+        .{ 10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0 },
+        .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 },
+        .{ 14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3 },
+    };
+
+    h: [8]u64,
+
+    fn compress(h: *[8]u64, m: *const [16]u64, t: u64, last: bool) void {
+        var v: [16]u64 = undefined;
+        inline for (0..8) |i| {
+            v[i] = h[i];
+            v[i + 8] = iv[i];
+        }
+        v[12] ^= t;
+        if (last) v[14] = ~v[14];
+
+        const G = struct {
+            inline fn f(st: *[16]u64, comptime a: usize, comptime b: usize, comptime c: usize, comptime d: usize, x: u64, y: u64) void {
+                st[a] = st[a] +% st[b] +% x;
+                st[d] = std.math.rotr(u64, st[d] ^ st[a], 32);
+                st[c] = st[c] +% st[d];
+                st[b] = std.math.rotr(u64, st[b] ^ st[c], 24);
+                st[a] = st[a] +% st[b] +% y;
+                st[d] = std.math.rotr(u64, st[d] ^ st[a], 16);
+                st[c] = st[c] +% st[d];
+                st[b] = std.math.rotr(u64, st[b] ^ st[c], 63);
+            }
+        }.f;
+
+        inline for (0..12) |r| {
+            const s = sigma[r];
+            G(&v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
+            G(&v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
+            G(&v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
+            G(&v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
+            G(&v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
+            G(&v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
+            G(&v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
+            G(&v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
+        }
+        inline for (0..8) |i| {
+            h[i] ^= v[i] ^ v[i + 8];
+        }
+    }
+
+    pub fn init(link_key: Key) HeaderMaskState {
+        var h = iv;
+        h[0] ^= 0x01010000 ^ (@as(u64, KEY_LEN) << 8) ^ KEY_LEN;
+        var m = [_]u64{0} ** 16;
+        inline for (0..4) |i| {
+            m[i] = std.mem.readInt(u64, link_key[8 * i ..][0..8], .little);
+        }
+        compress(&h, &m, 128, false);
+        return .{ .h = h };
+    }
+
+    pub fn mask(self: HeaderMaskState, tag: []const u8, out: []u8) void {
+        std.debug.assert(tag.len == TAG_LEN);
+        std.debug.assert(out.len <= KEY_LEN);
+        var h = self.h;
+        var m = [_]u64{0} ** 16;
+        m[0] = comptime std.mem.readInt(u64, OBFS_LABEL[0..8], .little);
+        m[1] = comptime std.mem.readInt(u64, OBFS_LABEL[8..16], .little);
+        m[2] = std.mem.readInt(u64, tag[0..8], .little);
+        m[3] = std.mem.readInt(u64, tag[8..16], .little);
+        compress(&h, &m, 128 + OBFS_LABEL.len + TAG_LEN, true);
+        var digest: Key = undefined;
+        inline for (0..4) |i| {
+            std.mem.writeInt(u64, digest[8 * i ..][0..8], h[i], .little);
+        }
+        @memcpy(out, digest[0..out.len]);
+    }
+};
+
 pub fn headerMask(link_key: Key, tag: []const u8, out: []u8) void {
-    std.debug.assert(tag.len == TAG_LEN);
-    std.debug.assert(out.len <= KEY_LEN);
-    const Blake2b256 = std.crypto.hash.blake2.Blake2b256;
-    var msg: [OBFS_LABEL.len + TAG_LEN]u8 = undefined;
-    @memcpy(msg[0..OBFS_LABEL.len], OBFS_LABEL);
-    @memcpy(msg[OBFS_LABEL.len..][0..TAG_LEN], tag[0..TAG_LEN]);
-    var digest: Key = undefined;
-    Blake2b256.hash(&msg, &digest, .{ .key = &link_key });
-    @memcpy(out, digest[0..out.len]);
+    HeaderMaskState.init(link_key).mask(tag, out);
 }
 
 /// Derive a per-session key from a directional link key and a boot epoch
@@ -119,6 +210,8 @@ pub const NonceCounter = struct {
 pub const TxSession = struct {
     /// Stable directional link key (kept for inspection/tests).
     link_key: Key,
+    /// Precomputed Blake2b-256 keyed Block-0 midstate for `headerMask`.
+    obfs: HeaderMaskState,
     /// Epoch-bound session key = deriveSessionKey(link_key, epoch).
     skey: Key,
     /// This daemon's boot epoch, carried on the wire.
@@ -129,6 +222,7 @@ pub const TxSession = struct {
     pub fn init(link_key: Key, epoch: u64) TxSession {
         return .{
             .link_key = link_key,
+            .obfs = HeaderMaskState.init(link_key),
             .skey = deriveSessionKey(link_key, epoch),
             .epoch = epoch,
         };
@@ -142,6 +236,8 @@ pub const TxSession = struct {
 pub const RxSession = struct {
     /// Stable directional link key; session keys are derived from it on demand.
     link_key: Key,
+    /// Precomputed Blake2b-256 keyed Block-0 midstate for `headerMask`.
+    obfs: HeaderMaskState,
     /// Currently-adopted peer epoch (0 = none seen yet).
     epoch: u64 = 0,
     /// Cached session key for `epoch` (valid only when `epoch != 0`).
@@ -150,7 +246,298 @@ pub const RxSession = struct {
     window: ReplayWindow = .{},
 
     pub fn init(link_key: Key) RxSession {
-        return .{ .link_key = link_key };
+        return .{
+            .link_key = link_key,
+            .obfs = HeaderMaskState.init(link_key),
+        };
+    }
+};
+
+/// Pure-Zig SoA SIMD ChaCha20-Poly1305 fast path for little-endian x86_64 and
+/// aarch64 targets (empty AAD, per Subnetra wire v1). Fixes three codegen
+/// bottlenecks in `std.crypto.chacha20`:
+///   1. Replaces the scalar byte-by-byte copy + XOR loop with direct 16B SIMD XOR.
+///   2. Uses column-transposed (SoA) 4-block (NEON/SSE2) or 8-block (AVX2)
+///      parallel rounds with zero intra-round shuffles.
+///   3. Fuses `ctr=0` (Poly1305 key) into the first 4-block batch on `seal` for
+///      packets >= 192 bytes, and uses a single-block core for short tails and
+///      `open`'s verify-first Poly1305 key (never wasting 3 SIMD lanes).
+///
+/// Big-endian and smaller targets (MIPS, ARMv5/v7) delegate to `std.crypto`'s
+/// `ChaCha20Poly1305` so binary size stays compact and endianness stays exact.
+const use_simd_chacha = builtin.cpu.arch.endian() == .little and
+    (builtin.cpu.arch == .aarch64 or builtin.cpu.arch == .x86_64);
+
+const SimdChaCha = struct {
+    const V4 = @Vector(4, u32);
+    const V8 = @Vector(8, u32);
+    const V16u8 = @Vector(16, u8);
+    const has_avx2 = builtin.cpu.arch == .x86_64 and builtin.cpu.has(.x86, .avx2);
+
+    inline fn rotl(comptime V: type, v: V, comptime n: u5) V {
+        return (v << @splat(n)) | (v >> @splat(@as(u5, @intCast(32 - @as(u6, n)))));
+    }
+
+    inline fn qr(comptime V: type, s: *[16]V, comptime a: usize, comptime b: usize, comptime c: usize, comptime d: usize) void {
+        s[a] +%= s[b];
+        s[d] = rotl(V, s[d] ^ s[a], 16);
+        s[c] +%= s[d];
+        s[b] = rotl(V, s[b] ^ s[c], 12);
+        s[a] +%= s[b];
+        s[d] = rotl(V, s[d] ^ s[a], 8);
+        s[c] +%= s[d];
+        s[b] = rotl(V, s[b] ^ s[c], 7);
+    }
+
+    inline fn transpose4(r0: V4, r1: V4, r2: V4, r3: V4) [4]V4 {
+        const t0 = @shuffle(u32, r0, r1, [4]i32{ 0, -1, 1, -2 });
+        const t1 = @shuffle(u32, r2, r3, [4]i32{ 0, -1, 1, -2 });
+        const t2 = @shuffle(u32, r0, r1, [4]i32{ 2, -3, 3, -4 });
+        const t3 = @shuffle(u32, r2, r3, [4]i32{ 2, -3, 3, -4 });
+        return .{
+            @shuffle(u32, t0, t1, [4]i32{ 0, 1, -1, -2 }),
+            @shuffle(u32, t0, t1, [4]i32{ 2, 3, -3, -4 }),
+            @shuffle(u32, t2, t3, [4]i32{ 0, 1, -1, -2 }),
+            @shuffle(u32, t2, t3, [4]i32{ 2, 3, -3, -4 }),
+        };
+    }
+
+    inline fn block1(key: Key, nonce: [NONCE_LEN]u8, ctr: u32) [4]V4 {
+        const c0 = V4{ 0x61707865, 0x3320646e, 0x79622d32, 0x6b206574 };
+        const k0: V4 = @bitCast(key[0..16].*);
+        const k1: V4 = @bitCast(key[16..32].*);
+        const d0 = V4{
+            ctr,
+            std.mem.readInt(u32, nonce[0..4], .little),
+            std.mem.readInt(u32, nonce[4..8], .little),
+            std.mem.readInt(u32, nonce[8..12], .little),
+        };
+        var a = c0;
+        var b = k0;
+        var c = k1;
+        var d = d0;
+        var r: usize = 0;
+        while (r < 10) : (r += 1) {
+            a +%= b;
+            d = rotl(V4, d ^ a, 16);
+            c +%= d;
+            b = rotl(V4, b ^ c, 12);
+            a +%= b;
+            d = rotl(V4, d ^ a, 8);
+            c +%= d;
+            b = rotl(V4, b ^ c, 7);
+
+            b = @shuffle(u32, b, undefined, [4]i32{ 1, 2, 3, 0 });
+            c = @shuffle(u32, c, undefined, [4]i32{ 2, 3, 0, 1 });
+            d = @shuffle(u32, d, undefined, [4]i32{ 3, 0, 1, 2 });
+
+            a +%= b;
+            d = rotl(V4, d ^ a, 16);
+            c +%= d;
+            b = rotl(V4, b ^ c, 12);
+            a +%= b;
+            d = rotl(V4, d ^ a, 8);
+            c +%= d;
+            b = rotl(V4, b ^ c, 7);
+
+            b = @shuffle(u32, b, undefined, [4]i32{ 3, 0, 1, 2 });
+            c = @shuffle(u32, c, undefined, [4]i32{ 2, 3, 0, 1 });
+            d = @shuffle(u32, d, undefined, [4]i32{ 1, 2, 3, 0 });
+        }
+        return .{ a +% c0, b +% k0, c +% k1, d +% d0 };
+    }
+
+    inline fn polyKey(key: Key, nonce: [NONCE_LEN]u8) [32]u8 {
+        const blk = block1(key, nonce, 0);
+        var out: [32]u8 = undefined;
+        out[0..16].* = @bitCast(blk[0]);
+        out[16..32].* = @bitCast(blk[1]);
+        return out;
+    }
+
+    inline fn runSoa4(init_s: *const [16]V4) [16]V4 {
+        var s = init_s.*;
+        var r: usize = 0;
+        while (r < 10) : (r += 1) {
+            qr(V4, &s, 0, 4, 8, 12);
+            qr(V4, &s, 1, 5, 9, 13);
+            qr(V4, &s, 2, 6, 10, 14);
+            qr(V4, &s, 3, 7, 11, 15);
+            qr(V4, &s, 0, 5, 10, 15);
+            qr(V4, &s, 1, 6, 11, 12);
+            qr(V4, &s, 2, 7, 8, 13);
+            qr(V4, &s, 3, 4, 9, 14);
+        }
+        inline for (0..16) |i| s[i] +%= init_s[i];
+        return s;
+    }
+
+    inline fn initSoa4(key: Key, nonce: [NONCE_LEN]u8) [16]V4 {
+        var init_s: [16]V4 = undefined;
+        init_s[0] = @splat(0x61707865);
+        init_s[1] = @splat(0x3320646e);
+        init_s[2] = @splat(0x79622d32);
+        init_s[3] = @splat(0x6b206574);
+        inline for (0..8) |i| init_s[4 + i] = @splat(std.mem.readInt(u32, key[i * 4 ..][0..4], .little));
+        init_s[12] = @splat(0);
+        init_s[13] = @splat(std.mem.readInt(u32, nonce[0..4], .little));
+        init_s[14] = @splat(std.mem.readInt(u32, nonce[4..8], .little));
+        init_s[15] = @splat(std.mem.readInt(u32, nonce[8..12], .little));
+        return init_s;
+    }
+
+    fn xorStream(out: []u8, in: []const u8, key: Key, nonce: [NONCE_LEN]u8, start_ctr: u32, start_off: usize) void {
+        var ctr: u32 = start_ctr;
+        var off: usize = start_off;
+
+        if (comptime has_avx2) {
+            if (off + 512 <= in.len) {
+                var init_s8: [16]V8 = undefined;
+                init_s8[0] = @splat(0x61707865);
+                init_s8[1] = @splat(0x3320646e);
+                init_s8[2] = @splat(0x79622d32);
+                init_s8[3] = @splat(0x6b206574);
+                inline for (0..8) |i| init_s8[4 + i] = @splat(std.mem.readInt(u32, key[i * 4 ..][0..4], .little));
+                init_s8[13] = @splat(std.mem.readInt(u32, nonce[0..4], .little));
+                init_s8[14] = @splat(std.mem.readInt(u32, nonce[4..8], .little));
+                init_s8[15] = @splat(std.mem.readInt(u32, nonce[8..12], .little));
+                while (off + 512 <= in.len) : (off += 512) {
+                    init_s8[12] = V8{ ctr, ctr +% 1, ctr +% 2, ctr +% 3, ctr +% 4, ctr +% 5, ctr +% 6, ctr +% 7 };
+                    var s = init_s8;
+                    var r: usize = 0;
+                    while (r < 10) : (r += 1) {
+                        qr(V8, &s, 0, 4, 8, 12);
+                        qr(V8, &s, 1, 5, 9, 13);
+                        qr(V8, &s, 2, 6, 10, 14);
+                        qr(V8, &s, 3, 7, 11, 15);
+                        qr(V8, &s, 0, 5, 10, 15);
+                        qr(V8, &s, 1, 6, 11, 12);
+                        qr(V8, &s, 2, 7, 8, 13);
+                        qr(V8, &s, 3, 4, 9, 14);
+                    }
+                    inline for (0..16) |i| s[i] +%= init_s8[i];
+                    inline for (0..2) |half| {
+                        const lo_mask = if (half == 0) [4]i32{ 0, 1, 2, 3 } else [4]i32{ 4, 5, 6, 7 };
+                        inline for (0..4) |row| {
+                            const r0 = @shuffle(u32, s[row * 4 + 0], undefined, lo_mask);
+                            const r1 = @shuffle(u32, s[row * 4 + 1], undefined, lo_mask);
+                            const r2 = @shuffle(u32, s[row * 4 + 2], undefined, lo_mask);
+                            const r3 = @shuffle(u32, s[row * 4 + 3], undefined, lo_mask);
+                            const tr = transpose4(r0, r1, r2, r3);
+                            inline for (0..4) |blk| {
+                                const pos = off + (half * 4 + blk) * 64 + row * 16;
+                                const p: V16u8 = in[pos..][0..16].*;
+                                const ks: V16u8 = @bitCast(tr[blk]);
+                                out[pos..][0..16].* = p ^ ks;
+                            }
+                        }
+                    }
+                    ctr +%= 8;
+                }
+            }
+        }
+
+        if (off + 256 <= in.len) {
+            var init_s = initSoa4(key, nonce);
+            while (off + 256 <= in.len) : (off += 256) {
+                init_s[12] = V4{ ctr, ctr +% 1, ctr +% 2, ctr +% 3 };
+                const s = runSoa4(&init_s);
+                inline for (0..4) |row| {
+                    const tr = transpose4(s[row * 4 + 0], s[row * 4 + 1], s[row * 4 + 2], s[row * 4 + 3]);
+                    inline for (0..4) |blk| {
+                        const pos = off + blk * 64 + row * 16;
+                        const p: V16u8 = in[pos..][0..16].*;
+                        const ks: V16u8 = @bitCast(tr[blk]);
+                        out[pos..][0..16].* = p ^ ks;
+                    }
+                }
+                ctr +%= 4;
+            }
+        }
+
+        while (off < in.len) {
+            const blk = block1(key, nonce, ctr);
+            const s0: V16u8 = @bitCast(blk[0]);
+            const s1: V16u8 = @bitCast(blk[1]);
+            const s2: V16u8 = @bitCast(blk[2]);
+            const s3: V16u8 = @bitCast(blk[3]);
+            if (off + 64 <= in.len) {
+                out[off + 0 ..][0..16].* = @as(V16u8, in[off + 0 ..][0..16].*) ^ s0;
+                out[off + 16 ..][0..16].* = @as(V16u8, in[off + 16 ..][0..16].*) ^ s1;
+                out[off + 32 ..][0..16].* = @as(V16u8, in[off + 32 ..][0..16].*) ^ s2;
+                out[off + 48 ..][0..16].* = @as(V16u8, in[off + 48 ..][0..16].*) ^ s3;
+                off += 64;
+            } else {
+                var ks: [64]u8 = undefined;
+                ks[0..16].* = s0;
+                ks[16..32].* = s1;
+                ks[32..48].* = s2;
+                ks[48..64].* = s3;
+                const rem = in.len - off;
+                for (0..rem) |j| out[off + j] = in[off + j] ^ ks[j];
+                break;
+            }
+            ctr +%= 1;
+        }
+    }
+
+    inline fn polyTagEmptyAad(pk: *const [32]u8, ct: []const u8, tag: *[TAG_LEN]u8) void {
+        var mac = Poly1305.init(pk);
+        mac.update(ct);
+        mac.pad();
+        var lens: [16]u8 = undefined;
+        std.mem.writeInt(u64, lens[0..8], 0, .little);
+        std.mem.writeInt(u64, lens[8..16], ct.len, .little);
+        mac.update(&lens);
+        mac.final(tag);
+    }
+
+    fn encrypt(ct: []u8, tag: *[TAG_LEN]u8, pt: []const u8, nonce: [NONCE_LEN]u8, key: Key) void {
+        var pk: [32]u8 = undefined;
+        if (pt.len >= 192) {
+            // Fuse ctr=0 (Poly1305 key) with ctr=1..3 (first 192 bytes) into one
+            // 4-block SoA batch, eliminating the standalone polyKey ChaCha20 call.
+            var init_s = initSoa4(key, nonce);
+            init_s[12] = V4{ 0, 1, 2, 3 };
+            const s = runSoa4(&init_s);
+            inline for (0..2) |row| {
+                const tr = transpose4(s[row * 4 + 0], s[row * 4 + 1], s[row * 4 + 2], s[row * 4 + 3]);
+                pk[row * 16 ..][0..16].* = @bitCast(tr[0]);
+                inline for (1..4) |blk| {
+                    const pos = (blk - 1) * 64 + row * 16;
+                    const p: V16u8 = pt[pos..][0..16].*;
+                    const ks: V16u8 = @bitCast(tr[blk]);
+                    ct[pos..][0..16].* = p ^ ks;
+                }
+            }
+            inline for (2..4) |row| {
+                const tr = transpose4(s[row * 4 + 0], s[row * 4 + 1], s[row * 4 + 2], s[row * 4 + 3]);
+                inline for (1..4) |blk| {
+                    const pos = (blk - 1) * 64 + row * 16;
+                    const p: V16u8 = pt[pos..][0..16].*;
+                    const ks: V16u8 = @bitCast(tr[blk]);
+                    ct[pos..][0..16].* = p ^ ks;
+                }
+            }
+            xorStream(ct, pt, key, nonce, 4, 192);
+        } else {
+            pk = polyKey(key, nonce);
+            xorStream(ct, pt, key, nonce, 1, 0);
+        }
+        polyTagEmptyAad(&pk, ct, tag);
+    }
+
+    fn decrypt(pt: []u8, ct: []const u8, tag: [TAG_LEN]u8, nonce: [NONCE_LEN]u8, key: Key) std.crypto.errors.AuthenticationError!void {
+        // Verify-then-decrypt: authenticate the ciphertext before writing plaintext.
+        const pk = polyKey(key, nonce);
+        var computed_tag: [TAG_LEN]u8 = undefined;
+        polyTagEmptyAad(&pk, ct, &computed_tag);
+        if (!std.crypto.timing_safe.eql([TAG_LEN]u8, computed_tag, tag)) {
+            std.crypto.secureZero(u8, &computed_tag);
+            @memset(pt, undefined);
+            return error.AuthenticationFailed;
+        }
+        xorStream(pt, ct, key, nonce, 1, 0);
     }
 };
 
@@ -161,7 +548,11 @@ pub fn seal(key: Key, seq: u64, plaintext: []const u8, out: []u8) usize {
     std.debug.assert(out.len >= plaintext.len + TAG_LEN);
     const ct = out[0..plaintext.len];
     var tag: [TAG_LEN]u8 = undefined;
-    Aead.encrypt(ct, &tag, plaintext, &.{}, nonceFromSeq(seq), key);
+    if (comptime use_simd_chacha) {
+        SimdChaCha.encrypt(ct, &tag, plaintext, nonceFromSeq(seq), key);
+    } else {
+        Aead.encrypt(ct, &tag, plaintext, &.{}, nonceFromSeq(seq), key);
+    }
     @memcpy(out[plaintext.len..][0..TAG_LEN], &tag);
     return plaintext.len + TAG_LEN;
 }
@@ -175,7 +566,11 @@ pub fn open(key: Key, seq: u64, ciphertext: []const u8, out: []u8) !usize {
     var tag: [TAG_LEN]u8 = undefined;
     @memcpy(&tag, ciphertext[ciphertext.len - TAG_LEN ..][0..TAG_LEN]);
     std.debug.assert(out.len >= ct.len);
-    try Aead.decrypt(out[0..ct.len], ct, tag, &.{}, nonceFromSeq(seq), key);
+    if (comptime use_simd_chacha) {
+        try SimdChaCha.decrypt(out[0..ct.len], ct, tag, nonceFromSeq(seq), key);
+    } else {
+        try Aead.decrypt(out[0..ct.len], ct, tag, &.{}, nonceFromSeq(seq), key);
+    }
     return ct.len;
 }
 
@@ -409,4 +804,74 @@ test "Session epoch: restart with a fresh epoch avoids (key,nonce) reuse" {
     // Neither lifetime's packet opens under the other lifetime's session key.
     var opened: [plain.len]u8 = undefined;
     try std.testing.expectError(error.AuthenticationFailed, open(s2.skey, seq1, &ct1, &opened));
+}
+
+test "HeaderMaskState matches std.crypto Blake2b256 keyed hash bit-for-bit" {
+    const Blake2b256 = std.crypto.hash.blake2.Blake2b256;
+    var prng = std.Random.DefaultPrng.init(0x5EED_CAFE);
+    const rand = prng.random();
+    var i: usize = 0;
+    while (i < 64) : (i += 1) {
+        var key: Key = undefined;
+        var tag: [TAG_LEN]u8 = undefined;
+        rand.bytes(&key);
+        rand.bytes(&tag);
+
+        var msg: [OBFS_LABEL.len + TAG_LEN]u8 = undefined;
+        @memcpy(msg[0..OBFS_LABEL.len], OBFS_LABEL);
+        @memcpy(msg[OBFS_LABEL.len..][0..TAG_LEN], &tag);
+        var expect: Key = undefined;
+        Blake2b256.hash(&msg, &expect, .{ .key = &key });
+
+        var got: [20]u8 = undefined;
+        HeaderMaskState.init(key).mask(&tag, &got);
+        try std.testing.expectEqualSlices(u8, expect[0..20], &got);
+    }
+}
+
+test "seal/open match std.crypto ChaCha20Poly1305 bit-for-bit across all boundary lengths" {
+    var prng = std.Random.DefaultPrng.init(0xC0DE_1452);
+    const rand = prng.random();
+    var key: Key = undefined;
+    rand.bytes(&key);
+
+    var pt: [1452]u8 = undefined;
+    rand.bytes(&pt);
+
+    var std_ct: [1452 + TAG_LEN]u8 = undefined;
+    var fast_ct: [1452 + TAG_LEN]u8 = undefined;
+    var opened: [1452]u8 = undefined;
+
+    // Exercise every length 0..300 (covers 0, 1, 63, 64, 65, 191, 192, 193, 255, 256, 257)
+    // plus larger MTU/AVX2 boundaries.
+    const extra = [_]usize{ 511, 512, 513, 704, 1023, 1024, 1025, 1280, 1399, 1400, 1401, 1436, 1451, 1452 };
+    var len: usize = 0;
+    while (len <= 300) : (len += 1) {
+        const seq: u64 = len + 1;
+        var std_tag: [TAG_LEN]u8 = undefined;
+        Aead.encrypt(std_ct[0..len], &std_tag, pt[0..len], &.{}, nonceFromSeq(seq), key);
+        @memcpy(std_ct[len..][0..TAG_LEN], &std_tag);
+
+        const out_len = seal(key, seq, pt[0..len], &fast_ct);
+        try std.testing.expectEqual(len + TAG_LEN, out_len);
+        try std.testing.expectEqualSlices(u8, std_ct[0..out_len], fast_ct[0..out_len]);
+
+        const plen = try open(key, seq, fast_ct[0..out_len], &opened);
+        try std.testing.expectEqual(len, plen);
+        try std.testing.expectEqualSlices(u8, pt[0..len], opened[0..plen]);
+    }
+    for (extra) |sz| {
+        const seq: u64 = sz + 1000;
+        var std_tag: [TAG_LEN]u8 = undefined;
+        Aead.encrypt(std_ct[0..sz], &std_tag, pt[0..sz], &.{}, nonceFromSeq(seq), key);
+        @memcpy(std_ct[sz..][0..TAG_LEN], &std_tag);
+
+        const out_len = seal(key, seq, pt[0..sz], &fast_ct);
+        try std.testing.expectEqual(sz + TAG_LEN, out_len);
+        try std.testing.expectEqualSlices(u8, std_ct[0..out_len], fast_ct[0..out_len]);
+
+        const plen = try open(key, seq, fast_ct[0..out_len], &opened);
+        try std.testing.expectEqual(sz, plen);
+        try std.testing.expectEqualSlices(u8, pt[0..sz], opened[0..plen]);
+    }
 }

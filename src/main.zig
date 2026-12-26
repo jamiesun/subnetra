@@ -132,27 +132,55 @@ fn loadConfig(allocator: std.mem.Allocator, path: [:0]const u8, explicit: bool, 
     try bt.config.Config.parseInto(allocator, buf[0..total], out);
 }
 
-/// Target kernel UDP send/receive socket buffer size (4 MiB). Applied
-/// best-effort on startup so hub relay bursts and high-BDP links do not drop
-/// in the kernel's default ~212 KiB socket queue.
-const UDP_SOCKBUF_BYTES: i32 = 4 * 1024 * 1024;
+/// Target kernel UDP socket buffer sizes. Applied best-effort before
+/// `dropCapabilities()` so Linux hubs with `CAP_NET_ADMIN` can use
+/// `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` instead of being silently clamped to the
+/// default 208 KiB `rmem_max`. Spokes use a smaller `SNDBUF` to avoid
+/// multi-second bufferbloat on constrained WAN uplinks.
+const HUB_UDP_RCVBUF_BYTES: i32 = 4 * 1024 * 1024;
+const HUB_UDP_SNDBUF_BYTES: i32 = 4 * 1024 * 1024;
+const SPOKE_UDP_RCVBUF_BYTES: i32 = 2 * 1024 * 1024;
+const SPOKE_UDP_SNDBUF_BYTES: i32 = 512 * 1024;
 
-/// Best-effort enlarge kernel UDP send/receive buffers. Failures (e.g. low
-/// `rmem_max`/`wmem_max` or unprivileged container limits) are ignored so
-/// startup never breaks on constrained hosts.
-fn tuneUdpSocket(fd: sys.fd_t) void {
-    const sz: i32 = UDP_SOCKBUF_BYTES;
-    const bytes = std.mem.asBytes(&sz);
-    _ = sys.setsockopt(fd, @intCast(std.posix.SOL.SOCKET), @intCast(std.posix.SO.RCVBUF), bytes, @sizeOf(i32));
-    _ = sys.setsockopt(fd, @intCast(std.posix.SOL.SOCKET), @intCast(std.posix.SO.SNDBUF), bytes, @sizeOf(i32));
+// Linux socket option constants (asm-generic/socket.h, linux/in.h).
+const LINUX_SO_SNDBUFFORCE: u32 = 32;
+const LINUX_SO_RCVBUFFORCE: u32 = 33;
+const LINUX_IPPROTO_IP: i32 = 0;
+const LINUX_IP_MTU_DISCOVER: u32 = 10;
+const LINUX_IP_PMTUDISC_DO: i32 = 2;
+
+/// Best-effort tune kernel UDP socket buffers and DF/PMTU discovery. Failures
+/// (e.g. unprivileged container limits) are ignored so startup never breaks on
+/// constrained hosts.
+fn tuneUdpSocket(fd: sys.fd_t, spoke_profile: bool) void {
+    const rcv_sz: i32 = if (spoke_profile) SPOKE_UDP_RCVBUF_BYTES else HUB_UDP_RCVBUF_BYTES;
+    const snd_sz: i32 = if (spoke_profile) SPOKE_UDP_SNDBUF_BYTES else HUB_UDP_SNDBUF_BYTES;
+    const sol_socket: i32 = @intCast(std.posix.SOL.SOCKET);
+
+    if (builtin.os.tag == .linux) {
+        // Try FORCE variants first while CAP_NET_ADMIN is still held so the
+        // kernel does not silently clamp to default rmem_max/wmem_max (208 KiB).
+        if (sys.errno(sys.setsockopt(fd, sol_socket, LINUX_SO_RCVBUFFORCE, std.mem.asBytes(&rcv_sz), @sizeOf(i32))) != .SUCCESS) {
+            _ = sys.setsockopt(fd, sol_socket, @intCast(std.posix.SO.RCVBUF), std.mem.asBytes(&rcv_sz), @sizeOf(i32));
+        }
+        if (sys.errno(sys.setsockopt(fd, sol_socket, LINUX_SO_SNDBUFFORCE, std.mem.asBytes(&snd_sz), @sizeOf(i32))) != .SUCCESS) {
+            _ = sys.setsockopt(fd, sol_socket, @intCast(std.posix.SO.SNDBUF), std.mem.asBytes(&snd_sz), @sizeOf(i32));
+        }
+        // Prevent silent outer IPv4 fragmentation on the underlay.
+        const pmtu_do: i32 = LINUX_IP_PMTUDISC_DO;
+        _ = sys.setsockopt(fd, LINUX_IPPROTO_IP, LINUX_IP_MTU_DISCOVER, std.mem.asBytes(&pmtu_do), @sizeOf(i32));
+    } else {
+        _ = sys.setsockopt(fd, sol_socket, @intCast(std.posix.SO.RCVBUF), std.mem.asBytes(&rcv_sz), @sizeOf(i32));
+        _ = sys.setsockopt(fd, sol_socket, @intCast(std.posix.SO.SNDBUF), std.mem.asBytes(&snd_sz), @sizeOf(i32));
+    }
 }
 
 /// Open and bind a non-blocking IPv4 UDP socket on 0.0.0.0:`port`.
-fn openUdp(port: u16) !sys.fd_t {
+fn openUdp(port: u16, spoke_profile: bool) !sys.fd_t {
     const fd = sys.socket(sys.AF.INET, sys.SOCK.DGRAM, 0, true, true) catch return error.UdpSocketFailed;
     errdefer _ = sys.close(fd);
 
-    tuneUdpSocket(fd);
+    tuneUdpSocket(fd, spoke_profile);
 
     var addr = sys.sockaddr.in{
         .family = sys.AF.INET,
@@ -318,7 +346,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         while (ci < udp_fd_count) : (ci += 1) _ = sys.close(udp_fds[ci]);
     }
     for (ports) |p| {
-        udp_fds[udp_fd_count] = openUdp(p) catch |err| {
+        udp_fds[udp_fd_count] = openUdp(p, cfg.role.spokeRole()) catch |err| {
             std.debug.print("udp bind failed ({s}) on port {d}\n", .{ @errorName(err), p });
             return err;
         };
@@ -351,7 +379,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .{ build_options.version, cfg.local_tun_mtu, cfg.listenPorts(), @tagName(bt.reactor.EgressMode.raw_direct), cfg.local_id, registry.len, cfg.obfuscate, tun.ifname(), sock_path },
     );
 
-    var reactor = bt.reactor.Reactor.init(tun.fd, udp_fds[0], &control, &active, &registry);
+    var reactor: bt.reactor.Reactor = undefined;
+    reactor.initInPlace(tun.fd, udp_fds[0], &control, &active, &registry);
+    reactor.tun_vnet_hdr = tun.vnet_hdr;
     {
         var ri: usize = 1;
         while (ri < udp_fd_count) : (ri += 1) reactor.addListenFd(udp_fds[ri]);

@@ -169,7 +169,7 @@ taxonomy, and alerting examples.
 | Target | How |
 |---|---|
 | **Container** (amd64 / arm64 / armv7 / armv5) | `docker pull ghcr.io/jamiesun/subnetra:latest` — ships a `HEALTHCHECK` so orchestrators report `healthy`/`unhealthy`. |
-| **Static binary** | Download `subnetra-<version>-linux-<arch>.tar.gz` (`ReleaseSmall`, ≤ 512 KB) or `…-fast.tar.gz` (`ReleaseFast`, throughput-optimized) from [Releases](https://github.com/jamiesun/subnetra/releases/latest) — no runtime to install. |
+| **Static binary** | Download `subnetra-<version>-linux-<arch>.tar.gz` (`ReleaseSmall`, ≤ 512 KB), `…-fast.tar.gz` (`ReleaseFast`), or `…-linux-amd64-v3-fast.tar.gz` (`x86_64_v3` AVX2/BMI2) from [Releases](https://github.com/jamiesun/subnetra/releases/latest) — no runtime to install. |
 | **Air-gapped / offline** | Load the per-arch `docker load`-able image tarball attached to each release; verify against `SHA256SUMS.txt`. |
 | **macOS spoke** | `subnetra-<version>-macos-arm64.tar.gz` (Apple Silicon) / `…-amd64` (Intel) — runbook-certified, see [`docs/macos-spoke-acceptance.md`](docs/macos-spoke-acceptance.md). |
 | **MikroTik RouterOS** | Scripted container bring-up/teardown in [`deploy/routeros/`](deploy/routeros/) — see [`docs/routeros-container.md`](docs/routeros-container.md). |

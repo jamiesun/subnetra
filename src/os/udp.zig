@@ -78,6 +78,9 @@ pub const UdpBatch = struct {
     /// forwarded tun packet from a relayed one for honest counter attribution).
     out_tags: [N]u8 = undefined,
     out_n: usize = 0,
+    /// Bitmask of slots accepted by the kernel during the most recent `flush()`.
+    /// Bit `i` set means slot `i` was sent successfully.
+    out_sent_mask: u32 = 0,
     send_scratch: Scratch = .{},
 
     /// Drain up to `N` datagrams from `fd` into the input buffers. Linux issues
@@ -190,19 +193,44 @@ pub const UdpBatch = struct {
         return self.out_lens[i];
     }
 
-    /// Transmit all staged datagrams and reset the stage. Each datagram leaves by
-    /// its own staged `out_fds[i]` (multi-port listening): the stage is walked in
-    /// slot order and split into contiguous same-fd runs, each run pushed with one
-    /// `sendmmsg` on Linux (a per-socket syscall) or a `sendto` loop on macOS.
-    /// Returns the number of leading datagrams the kernel accepted — matching
-    /// `sendmmsg` semantics, the first `sent` succeeded (a contiguous prefix
-    /// across runs) and the rest were not sent — so the caller attributes
-    /// success/drop per slot. Always clears the stage, even on a short send. When
-    /// every slot shares one fd (single-port node) this is exactly one run, i.e.
-    /// identical to the prior single-socket behaviour.
+    /// True if slot `i` was accepted by the kernel in the most recent `flush()`.
+    pub fn wasSent(self: *const UdpBatch, i: usize) bool {
+        return (self.out_sent_mask & (@as(u32, 1) << @intCast(i))) != 0;
+    }
+
+    /// Transmit all staged datagrams and reset the stage.
+    ///
+    /// - Single-datagram fast path (`n == 1`): issues one direct `sendto()` to
+    ///   avoid `sendmmsg`'s extra `mmsghdr`/`iovec` kernel copy on low-load/RTT
+    ///   interactive traffic.
+    /// - Single-socket batch (`n >= 2`, all slots share one fd): issues one
+    ///   `sendmmsg` directly from the lazily pinned `send_scratch`.
+    /// - Multi-port mixed-fd batch (`n >= 2`, multiple listen sockets): groups
+    ///   slots by `out_fd` (preserving per-fd / per-peer FIFO order) so a
+    ///   3-port hub issues at most 3 `sendmmsg` calls instead of splitting on
+    ///   every interleaved slot. Per-slot delivery is recorded in `out_sent_mask`
+    ///   (`wasSent(i)`).
     pub fn flush(self: *UdpBatch) usize {
         const n = self.out_n;
+        self.out_sent_mask = 0;
         if (n == 0) return 0;
+
+        // Single-packet fast path: direct sendto avoids mmsghdr/iovec setup.
+        if (n == 1) {
+            const fd = self.out_fds[0];
+            while (true) {
+                const rc = sys.sendto(fd, &self.out_bufs[0], self.out_lens[0], sys.MSG.DONTWAIT, @ptrCast(&self.out_addrs[0]), @sizeOf(sys.sockaddr.in));
+                const e = sys.errno(rc);
+                if (e == .INTR) continue;
+                self.out_n = 0;
+                if (e == .SUCCESS) {
+                    self.out_sent_mask = 1;
+                    return 1;
+                }
+                return 0;
+            }
+        }
+
         var sent: usize = 0;
         if (is_linux) {
             const linux = std.os.linux;
@@ -226,29 +254,72 @@ pub const UdpBatch = struct {
                 }
                 self.send_scratch.bound_base = base;
             }
-            var i: usize = 0;
-            while (i < n) : (i += 1) {
-                self.send_scratch.iov[i].len = self.out_lens[i];
-                self.send_scratch.msgs[i].len = 0;
+
+            // Check whether all staged slots target the same local socket fd.
+            const first_fd = self.out_fds[0];
+            var all_same_fd = true;
+            {
+                var i: usize = 0;
+                while (i < n) : (i += 1) {
+                    self.send_scratch.iov[i].len = self.out_lens[i];
+                    self.send_scratch.msgs[i].len = 0;
+                    if (self.out_fds[i] != first_fd) all_same_fd = false;
+                }
             }
-            // Walk contiguous same-fd runs in slot order; stop at the first short
-            // or failed send so `sent` stays a leading prefix the caller can map
-            // back to slots.
-            var run_start: usize = 0;
-            outer: while (run_start < n) {
-                const fd = self.out_fds[run_start];
-                var run_end = run_start + 1;
-                while (run_end < n and self.out_fds[run_end] == fd) : (run_end += 1) {}
-                while (sent < run_end) {
-                    const rc = linux.sendmmsg(@intCast(fd), self.send_scratch.msgs[sent..].ptr, @intCast(run_end - sent), sys.MSG.DONTWAIT);
+
+            if (all_same_fd) {
+                while (sent < n) {
+                    const rc = linux.sendmmsg(@intCast(first_fd), self.send_scratch.msgs[sent..].ptr, @intCast(n - sent), sys.MSG.DONTWAIT);
                     const e = sys.errno(rc);
                     if (e == .INTR) continue;
-                    if (e != .SUCCESS) break :outer; // EAGAIN/ENOBUFS/etc: remaining count as not-sent
+                    if (e != .SUCCESS) break;
                     const s: usize = @intCast(rc);
-                    if (s == 0) break :outer;
+                    if (s == 0) break;
                     sent += s;
                 }
-                run_start = run_end;
+                if (sent == N) {
+                    self.out_sent_mask = std.math.maxInt(u32);
+                } else if (sent > 0) {
+                    self.out_sent_mask = (@as(u32, 1) << @intCast(sent)) - 1;
+                }
+            } else {
+                // Multi-port hub: group slots by local fd in slot order so each
+                // distinct listen socket gets one coalesced sendmmsg while
+                // preserving per-peer FIFO order.
+                var visited: u32 = 0;
+                var grp_msgs: [N]linux.mmsghdr = undefined;
+                var grp_slots: [N]u8 = undefined;
+                var start: usize = 0;
+                while (start < n) : (start += 1) {
+                    const bit = @as(u32, 1) << @intCast(start);
+                    if (visited & bit != 0) continue;
+                    const fd = self.out_fds[start];
+                    var count: usize = 0;
+                    var j: usize = start;
+                    while (j < n) : (j += 1) {
+                        if (self.out_fds[j] == fd) {
+                            visited |= (@as(u32, 1) << @intCast(j));
+                            grp_msgs[count] = self.send_scratch.msgs[j];
+                            grp_slots[count] = @intCast(j);
+                            count += 1;
+                        }
+                    }
+                    var gsent: usize = 0;
+                    while (gsent < count) {
+                        const rc = linux.sendmmsg(@intCast(fd), grp_msgs[gsent..].ptr, @intCast(count - gsent), sys.MSG.DONTWAIT);
+                        const e = sys.errno(rc);
+                        if (e == .INTR) continue;
+                        if (e != .SUCCESS) break;
+                        const s: usize = @intCast(rc);
+                        if (s == 0) break;
+                        gsent += s;
+                    }
+                    var k: usize = 0;
+                    while (k < gsent) : (k += 1) {
+                        self.out_sent_mask |= (@as(u32, 1) << @intCast(grp_slots[k]));
+                    }
+                    sent += gsent;
+                }
             }
         } else {
             while (sent < n) {
@@ -257,6 +328,7 @@ pub const UdpBatch = struct {
                 const e = sys.errno(rc);
                 if (e == .INTR) continue;
                 if (e != .SUCCESS) break; // stop at first failure (sendmmsg leading-prefix semantics)
+                self.out_sent_mask |= (@as(u32, 1) << @intCast(sent));
                 sent += 1;
             }
         }
