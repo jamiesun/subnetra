@@ -20,6 +20,7 @@ VERSION="${SUBNETRA_VERSION:-}"
 ASSUME_YES="${ASSUME_YES:-0}"
 WANT_SERVICE="${SUBNETRA_SERVICE:-}"
 UNIT_DIR_OVERRIDE="${SUBNETRA_UNIT_DIR:-}"
+PROFILE="${SUBNETRA_PROFILE:-small}"
 
 # ---------- output helpers ----------
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
@@ -45,10 +46,11 @@ Options:
       --version VER    Release tag to install, e.g. v0.6.0 (default: latest).
       --service        Also install the (disabled) systemd/launchd service unit.
       --no-service     Do not install a service unit (skip the prompt).
+      --fast           Install the ReleaseFast (throughput-optimized) build instead of ReleaseSmall.
   -h, --help           Show this help and exit.
 
-Environment overrides: SUBNETRA_INSTALL_DIR, SUBNETRA_VERSION, SUBNETRA_SERVICE=1,
-                       SUBNETRA_UNIT_DIR, ASSUME_YES=1, NO_COLOR=1
+Environment overrides: SUBNETRA_INSTALL_DIR, SUBNETRA_VERSION, SUBNETRA_PROFILE=small|fast,
+                       SUBNETRA_SERVICE=1, SUBNETRA_UNIT_DIR, ASSUME_YES=1, NO_COLOR=1
 EOF
 }
 
@@ -62,6 +64,8 @@ while [ $# -gt 0 ]; do
     --version=*)    VERSION="${1#--version=}" ;;
     --service)      WANT_SERVICE=1 ;;
     --no-service)   WANT_SERVICE=0 ;;
+    --fast)         PROFILE=fast ;;
+    --small)        PROFILE=small ;;
     -h|--help)      usage; exit 0 ;;
     *)              err "unknown option: $1 (try --help)" ;;
   esac
@@ -100,7 +104,11 @@ if [ -z "$VERSION" ]; then
   esac
 fi
 
-ASSET="subnetra-${VERSION}-${OS}-${ARCH}.tar.gz"
+case "$PROFILE" in
+  small) ASSET="subnetra-${VERSION}-${OS}-${ARCH}.tar.gz" ;;
+  fast)  ASSET="subnetra-${VERSION}-${OS}-${ARCH}-fast.tar.gz" ;;
+  *)     err "unknown profile: $PROFILE (expected small or fast)" ;;
+esac
 DL="https://github.com/$REPO/releases/download/${VERSION}"
 
 # ---------- prompt helpers (read the controlling TTY so this works under curl|sh) ----------

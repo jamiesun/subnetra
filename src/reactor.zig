@@ -276,13 +276,17 @@ pub const Reactor = struct {
         while (true) {
             // Emit a due keepalive, then derive the poll timeout from the next
             // deadline. Driven purely by the poll timeout in this single loop —
-            // no threads, no timerfd, no second OS branch (issue #96).
-            const now = monoNs();
-            if (self.keepalive_ns != 0 and now >= self.keepalive_due_ns) {
-                self.sendKeepalive();
-                self.keepalive_due_ns = self.nextKeepaliveDueNs(now);
-            }
-            const n = try poller.wait(&ready, self.keepaliveTimeoutMs(now));
+            // no threads, no timerfd, no second OS branch (issue #96). When
+            // keepalive is disabled (hub), skip the monotonic clock read.
+            const timeout_ms: i32 = if (self.keepalive_ns != 0) blk: {
+                const now = monoNs();
+                if (now >= self.keepalive_due_ns) {
+                    self.sendKeepalive();
+                    self.keepalive_due_ns = self.nextKeepaliveDueNs(now);
+                }
+                break :blk self.keepaliveTimeoutMs(now);
+            } else -1;
+            const n = try poller.wait(&ready, timeout_ms);
             var i: usize = 0;
             while (i < n) : (i += 1) {
                 const fd = ready[i];
@@ -405,12 +409,16 @@ pub const Reactor = struct {
         while (true) {
             const got = self.udp.recv(fd);
             if (got == 0) break; // EAGAIN / drained -> done this tick
+            // Sample the observability wall clock once per received batch
+            // rather than per packet so high-PPS hubs avoid per-packet clock
+            // overhead while keeping `last_seen_wall_ns` accurate to the tick.
+            const batch_wall_ns = wallNs();
             var i: usize = 0;
             while (i < got) : (i += 1) {
                 const dgram = self.udp.datagram(i);
                 self.cInc("udp_rx_packets");
                 self.cAdd("udp_rx_bytes", @intCast(dgram.len));
-                self.processIngress(dgram, self.udp.source(i), fd_index);
+                self.processIngressAt(dgram, self.udp.source(i), fd_index, batch_wall_ns);
             }
         }
         self.flushEgress();
@@ -422,6 +430,10 @@ pub const Reactor = struct {
     /// drain in `pumpUdpIngress` so the per-packet security path is identical
     /// whether a batch holds one datagram or `UdpBatch.N` of them.
     fn processIngress(self: *Reactor, dgram: []u8, src: sys.sockaddr.in, fd_index: usize) void {
+        self.processIngressAt(dgram, src, fd_index, wallNs());
+    }
+
+    fn processIngressAt(self: *Reactor, dgram: []u8, src: sys.sockaddr.in, fd_index: usize, now_wall_ns: u64) void {
         // A known UDP source is only a candidate-key hint, never authority.
         const selected = if (self.obfuscate)
             wire_v1.selectMaskedPeer(self.registry, dgram, src, &self.obfs_scan_budget)
@@ -444,7 +456,7 @@ pub const Reactor = struct {
         // An authenticated, unreplayed keepalive already passed the empty-body
         // check in the codec. It refreshes the return path without TUN delivery.
         if (dgram[1] & wire_v1.FLAG_KEEPALIVE != 0) {
-            self.learnReturnPath(src_peer, src, fd_index);
+            self.learnReturnPath(src_peer, src, fd_index, now_wall_ns);
             self.cInc("keepalive_rx");
             return;
         }
@@ -465,7 +477,7 @@ pub const Reactor = struct {
         // it is genuinely `src_peer`. Learn its current endpoint so replies / hub
         // relays follow a roamed/NATed spoke. Gated on full decode + the spoof
         // check, so a replayed/forged/spoofed packet can never move the endpoint.
-        self.learnReturnPath(src_peer, src, fd_index);
+        self.learnReturnPath(src_peer, src, fd_index, now_wall_ns);
 
         const dst = ipv4Dst(pkt) orelse {
             self.cInc("drop_udp_not_ipv4");
@@ -604,8 +616,8 @@ pub const Reactor = struct {
     /// auth + replay checks and either a source-checked packet or a valid empty
     /// keepalive. Preserve the local port on egress for NAT. Neither field is
     /// written back to config.
-    fn learnReturnPath(self: *Reactor, p: *peer.Peer, src: sys.sockaddr.in, fd_index: usize) void {
-        p.last_seen_wall_ns = wallNs();
+    fn learnReturnPath(self: *Reactor, p: *peer.Peer, src: sys.sockaddr.in, fd_index: usize, now_wall_ns: u64) void {
+        p.last_seen_wall_ns = now_wall_ns;
         p.rx_fd_index = fd_index;
         if (p.endpoint) |old| {
             if (old.addr == src.addr and old.port == src.port) return;

@@ -43,6 +43,14 @@ pub const BUF_LEN: usize = 2048;
 const Scratch = if (is_linux) struct {
     msgs: [BATCH]std.os.linux.mmsghdr = undefined,
     iov: [BATCH]std.posix.iovec = undefined,
+    /// Address of the owning buffer array (`in_bufs` or `out_bufs`) that `iov`
+    /// and `msgs` were bound to. Comparing against the current address detects
+    /// both first use and any by-value move (e.g. `Reactor.init`) with a single
+    /// pointer check, avoiding per-call re-initialization of all `BATCH` slots.
+    bound_base: usize = 0,
+    /// Number of leading recv slots dirtied by the previous `recvmmsg` call
+    /// whose `namelen`/`len` must be reset before the next call.
+    dirty: usize = 0,
 } else struct {};
 
 /// Resident batched UDP I/O over a single non-blocking datagram socket.
@@ -80,21 +88,33 @@ pub const UdpBatch = struct {
     pub fn recv(self: *UdpBatch, fd: sys.fd_t) usize {
         if (is_linux) {
             const linux = std.os.linux;
-            var i: usize = 0;
-            while (i < N) : (i += 1) {
-                self.recv_scratch.iov[i] = .{ .base = &self.in_bufs[i], .len = BUF_LEN };
-                self.recv_scratch.msgs[i] = .{
-                    .hdr = .{
-                        .name = @ptrCast(&self.in_addrs[i]),
-                        .namelen = @sizeOf(sys.sockaddr.in),
-                        .iov = self.recv_scratch.iov[i..].ptr,
-                        .iovlen = 1,
-                        .control = null,
-                        .controllen = 0,
-                        .flags = 0,
-                    },
-                    .len = 0,
-                };
+            const base = @intFromPtr(&self.in_bufs);
+            if (self.recv_scratch.bound_base != base) {
+                var i: usize = 0;
+                while (i < N) : (i += 1) {
+                    self.recv_scratch.iov[i] = .{ .base = &self.in_bufs[i], .len = BUF_LEN };
+                    self.recv_scratch.msgs[i] = .{
+                        .hdr = .{
+                            .name = @ptrCast(&self.in_addrs[i]),
+                            .namelen = @sizeOf(sys.sockaddr.in),
+                            .iov = self.recv_scratch.iov[i..].ptr,
+                            .iovlen = 1,
+                            .control = null,
+                            .controllen = 0,
+                            .flags = 0,
+                        },
+                        .len = 0,
+                    };
+                }
+                self.recv_scratch.bound_base = base;
+                self.recv_scratch.dirty = 0;
+            } else {
+                var i: usize = 0;
+                while (i < self.recv_scratch.dirty) : (i += 1) {
+                    self.recv_scratch.msgs[i].hdr.namelen = @sizeOf(sys.sockaddr.in);
+                    self.recv_scratch.msgs[i].len = 0;
+                }
+                self.recv_scratch.dirty = 0;
             }
             while (true) {
                 const rc = linux.recvmmsg(@intCast(fd), &self.recv_scratch.msgs, N, sys.MSG.DONTWAIT, null);
@@ -102,6 +122,7 @@ pub const UdpBatch = struct {
                 if (e == .INTR) continue;
                 if (e != .SUCCESS) return 0;
                 const got: usize = @intCast(rc);
+                self.recv_scratch.dirty = got;
                 var k: usize = 0;
                 while (k < got) : (k += 1) self.in_lens[k] = self.recv_scratch.msgs[k].len;
                 return got;
@@ -185,21 +206,30 @@ pub const UdpBatch = struct {
         var sent: usize = 0;
         if (is_linux) {
             const linux = std.os.linux;
+            const base = @intFromPtr(&self.out_bufs);
+            if (self.send_scratch.bound_base != base) {
+                var i: usize = 0;
+                while (i < N) : (i += 1) {
+                    self.send_scratch.iov[i] = .{ .base = &self.out_bufs[i], .len = 0 };
+                    self.send_scratch.msgs[i] = .{
+                        .hdr = .{
+                            .name = @ptrCast(&self.out_addrs[i]),
+                            .namelen = @sizeOf(sys.sockaddr.in),
+                            .iov = self.send_scratch.iov[i..].ptr,
+                            .iovlen = 1,
+                            .control = null,
+                            .controllen = 0,
+                            .flags = 0,
+                        },
+                        .len = 0,
+                    };
+                }
+                self.send_scratch.bound_base = base;
+            }
             var i: usize = 0;
             while (i < n) : (i += 1) {
-                self.send_scratch.iov[i] = .{ .base = &self.out_bufs[i], .len = self.out_lens[i] };
-                self.send_scratch.msgs[i] = .{
-                    .hdr = .{
-                        .name = @ptrCast(&self.out_addrs[i]),
-                        .namelen = @sizeOf(sys.sockaddr.in),
-                        .iov = self.send_scratch.iov[i..].ptr,
-                        .iovlen = 1,
-                        .control = null,
-                        .controllen = 0,
-                        .flags = 0,
-                    },
-                    .len = 0,
-                };
+                self.send_scratch.iov[i].len = self.out_lens[i];
+                self.send_scratch.msgs[i].len = 0;
             }
             // Walk contiguous same-fd runs in slot order; stop at the first short
             // or failed send so `sent` stays a leading prefix the caller can map

@@ -45,6 +45,18 @@ pub fn build(b: *std.Build) void {
         .safe => .ReleaseSafe,
     };
 
+    // Strip debug symbols by default for ReleaseSmall and ReleaseFast so
+    // ReleaseFast artifacts stay compact (~660-730 KiB static musl instead of
+    // ~5 MiB with DWARF). Pass `-Dstrip=false` when profiling with symbols.
+    const strip: bool = b.option(
+        bool,
+        "strip",
+        "Strip debug symbols from executables (default: true for ReleaseSmall/ReleaseFast)",
+    ) orelse switch (optimize) {
+        .ReleaseSmall, .ReleaseFast => true,
+        .Debug, .ReleaseSafe => false,
+    };
+
     // Shared core library module: re-exports config / policy / crypto / tun /
     // reactor / uds so both the daemon and the control tool can import it.
     const core = b.addModule("subnetra", .{
@@ -67,6 +79,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
             .imports = &.{
                 .{ .name = "subnetra", .module = core },
             },
@@ -82,6 +95,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/subnetra.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
             .imports = &.{
                 .{ .name = "subnetra", .module = core },
             },
@@ -137,6 +151,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path(spec.src),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
             .imports = if (spec.needs_core) &core_import else &.{},
         });
         tool_mod.addImport("build_options", build_options_mod);

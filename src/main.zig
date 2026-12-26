@@ -132,10 +132,27 @@ fn loadConfig(allocator: std.mem.Allocator, path: [:0]const u8, explicit: bool, 
     try bt.config.Config.parseInto(allocator, buf[0..total], out);
 }
 
+/// Target kernel UDP send/receive socket buffer size (4 MiB). Applied
+/// best-effort on startup so hub relay bursts and high-BDP links do not drop
+/// in the kernel's default ~212 KiB socket queue.
+const UDP_SOCKBUF_BYTES: i32 = 4 * 1024 * 1024;
+
+/// Best-effort enlarge kernel UDP send/receive buffers. Failures (e.g. low
+/// `rmem_max`/`wmem_max` or unprivileged container limits) are ignored so
+/// startup never breaks on constrained hosts.
+fn tuneUdpSocket(fd: sys.fd_t) void {
+    const sz: i32 = UDP_SOCKBUF_BYTES;
+    const bytes = std.mem.asBytes(&sz);
+    _ = sys.setsockopt(fd, @intCast(std.posix.SOL.SOCKET), @intCast(std.posix.SO.RCVBUF), bytes, @sizeOf(i32));
+    _ = sys.setsockopt(fd, @intCast(std.posix.SOL.SOCKET), @intCast(std.posix.SO.SNDBUF), bytes, @sizeOf(i32));
+}
+
 /// Open and bind a non-blocking IPv4 UDP socket on 0.0.0.0:`port`.
 fn openUdp(port: u16) !sys.fd_t {
     const fd = sys.socket(sys.AF.INET, sys.SOCK.DGRAM, 0, true, true) catch return error.UdpSocketFailed;
     errdefer _ = sys.close(fd);
+
+    tuneUdpSocket(fd);
 
     var addr = sys.sockaddr.in{
         .family = sys.AF.INET,

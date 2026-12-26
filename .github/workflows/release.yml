@@ -145,6 +145,32 @@ jobs:
           rm -rf "dist/$stage"
           ls -l dist
 
+      - name: Cross-build static musl binaries (ReleaseFast)
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME}"
+          cpu_arg=""
+          if [ -n "${{ matrix.cpu }}" ]; then cpu_arg="-Dcpu=${{ matrix.cpu }}"; fi
+          zig build -Dtarget="${{ matrix.target }}" $cpu_arg -Doptimize=ReleaseFast
+          for bin in subnetrad subnetra; do
+            path="zig-out/bin/${bin}"
+            # Static musl gate still holds for ReleaseFast; size budget applies to ReleaseSmall.
+            if readelf -d "$path" 2>/dev/null | grep -q NEEDED; then
+              echo "ERROR: ${path} (${{ matrix.target }}, fast) is dynamically linked" >&2
+              exit 1
+            fi
+            size=$(stat -c%s "$path")
+            echo "${bin} (${{ matrix.arch }}, fast): ${size} bytes"
+          done
+          stage="subnetra-${version}-linux-${{ matrix.arch }}-fast"
+          mkdir -p "dist/$stage"
+          cp zig-out/bin/subnetrad zig-out/bin/subnetra "dist/$stage/"
+          cp config.example.json README.md LICENSE "dist/$stage/"
+          cp deploy/subnetrad.service "dist/$stage/"
+          tar -C dist -czf "dist/${stage}.tar.gz" "$stage"
+          rm -rf "dist/$stage"
+          ls -l dist
+
       - name: Package matched 128-peer hub and provisioning tools
         if: matrix.arch == 'arm64' || matrix.arch == 'amd64'
         run: |
@@ -158,6 +184,18 @@ jobs:
           done
           cp README.md LICENSE docs-site/en/src/configuration/routed-sites.md "dist/$stage/"
           tar -C dist -czf "dist/${stage}.tar.gz" "$stage"
+          rm -rf "dist/$stage"
+
+          stage_fast="subnetra-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}-hub128-fast"
+          zig build install tool:config-gen tool:config-lint -Dmax-peers=128 \
+            -Dtarget="${{ matrix.target }}" -Doptimize=ReleaseFast --prefix "dist/$stage_fast"
+          for bin in "dist/$stage_fast"/{bin,tools}/*; do
+            echo "$(basename "$bin") (${{ matrix.arch }}, hub128-fast): $(stat -c%s "$bin") bytes"
+            if readelf -l "$bin" | grep -q INTERP; then exit 1; fi
+          done
+          cp README.md LICENSE docs-site/en/src/configuration/routed-sites.md "dist/$stage_fast/"
+          tar -C dist -czf "dist/${stage_fast}.tar.gz" "$stage_fast"
+          rm -rf "dist/$stage_fast"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v5
@@ -213,6 +251,27 @@ jobs:
             echo "${bin} (macos-${{ matrix.arch }}): $(stat -c%s "$path") bytes"
           done
           stage="subnetra-${version}-macos-${{ matrix.arch }}"
+          mkdir -p "dist/$stage"
+          cp zig-out/bin/subnetrad zig-out/bin/subnetra "dist/$stage/"
+          cp config.example.json README.md LICENSE "dist/$stage/"
+          cp deploy/net.subnetra.subnetrad.plist "dist/$stage/"
+          tar -C dist -czf "dist/${stage}.tar.gz" "$stage"
+          rm -rf "dist/$stage"
+          ls -l dist
+
+      - name: Cross-build macOS binaries (ReleaseFast)
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME}"
+          zig build -Dtarget="${{ matrix.target }}" -Doptimize=ReleaseFast
+          for bin in subnetrad subnetra; do
+            path="zig-out/bin/${bin}"
+            if ! file "$path" | grep -q "Mach-O"; then
+              echo "ERROR: ${path} is not a Mach-O binary" >&2; file "$path"; exit 1
+            fi
+            echo "${bin} (macos-${{ matrix.arch }}, fast): $(stat -c%s "$path") bytes"
+          done
+          stage="subnetra-${version}-macos-${{ matrix.arch }}-fast"
           mkdir -p "dist/$stage"
           cp zig-out/bin/subnetrad zig-out/bin/subnetra "dist/$stage/"
           cp config.example.json README.md LICENSE "dist/$stage/"
