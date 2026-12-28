@@ -32,6 +32,29 @@ install, no kernel modules, no daemon zoo.
 - 🛰 **Publish a LAN from behind NAT** — e.g. a MikroTik router exposing `192.168.88.0/24` to the mesh.
 - 📦 **Run where heavy VPN stacks won't fit** — constrained containers, BusyBox, small ARM boxes, edge routers.
 
+## When the application is the spoke
+
+My TeamViewer sessions kept dropping every five minutes. I built Subtty because
+I wanted a remote shell I could stay connected to. Until then, I'd always
+thought of a spoke as a machine. Building Subtty showed me that **the
+application itself can be the spoke**.
+
+Subtty uses `subnetra-rs` and a userspace TCP/IP stack to join a Subnetra hub
+as a [Wire v1 spoke](docs/PROTOCOL.md#1-scope-and-model). It gets its own
+private IP without creating a TUN interface or changing the host's routes.
+
+That opens up a useful pattern for AI agents. A coding agent in a temporary
+sandbox could reach a test runner in a home lab through the hub. The runner
+could join as its own spoke, keeping its API off the public internet. Subnetra
+connects the two applications. The runner still decides which jobs the agent
+may start.
+
+### Related projects
+
+- [**Subtty**](https://github.com/talkincode/subtty) — remote terminals, desktop access and file transfers over Wire v1.
+- [**Subgrid**](https://github.com/talkincode/subgrid) — a self-hosted console for enrolling nodes, managing routes and monitoring links.
+- [**subnetra-rs**](https://github.com/talkincode/subnetra-rs) — a Rust SDK for embedding Wire v1 in applications, with an optional userspace IP stack.
+
 ## ✨ Highlights
 
 - **Runs anywhere, installs as one file** — a single static binary (**under 512 KB** on
