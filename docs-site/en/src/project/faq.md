@@ -133,9 +133,16 @@ and the [Roadmap](../reference/roadmap.md#explicit-non-goals).
 
 ### When is v2 (`kcp_arq` / `fec_xor`) coming?
 
-Those are **reserved interface points**, design-only, returning
-`error.NotImplemented` until the maintainer approves the design RFC. v1 ships
-`raw_direct` only. See the [Roadmap](../reference/roadmap.md).
+There is no release commitment. Direct is the only available mode. The
+[roadmap](../reference/roadmap.md) proposes studying low-delay FEC first
+and selective ARQ second.
+
+### Will I have to migrate working Direct links?
+
+No. Wire v1 Direct remains the maintained default. A future dual-version Hub
+must be able to serve old Direct peers alongside selected Wire v2 links.
+Both ends of any link you choose to change must support the same mode.
+See the [coexistence requirements](../reference/roadmap.md#coexistence-requirements).
 
 ### Why Zig, and why zero dependencies?
 

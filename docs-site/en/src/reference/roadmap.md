@@ -1,8 +1,9 @@
 # Roadmap
 
-Subnetra deliberately ships a small, finished **v1** and reserves a narrow set of
-**v2** interface points. This page describes what is delivered, what is reserved,
-and — just as importantly — what will **never** be built.
+**Wire v1 Direct remains the default for the long term.** Future releases
+must continue to maintain and optimize it alongside optional Wire v2 recovery.
+Software upgrades preserve existing Direct links. A software release number
+does not select a packet format.
 
 ## v1 — delivered
 
@@ -150,32 +151,50 @@ The earlier policy, dual-hub, profiling and scaling work remains in the backlog.
 | v0.21.0 | Profile Linux outer UDP batching, multi-flow GRO and ARM64 costs against paired runs. Explore 2 Gbit/s then 5 Gbit/s and 500k then 1M small-packet pps per core. Measure delivered traffic, control p99, RSS and size. |
 | v0.22.0 | Shard independent single-threaded hubs across cores. Validate cross-hub grants, capacity and isolation at 1,000 nodes. Map overlapping site LANs to unique RFC 1918 exports at managed gateways, with no change to source ownership checks. |
 | v1.0.0 | Long soaks, physical WAN and gateway trials, recovery drills, rolling compatibility, rollback and reproducible installation evidence. |
-| v2.0.0 | Research low-delay FEC first and selective ARQ second. Compare raw transport at 20/80/150 ms RTT, 1/3/5% loss and 100–300 ms bursts. Measure interaction p95/p99, freezes, goodput and overhead. Approval and updated framing are prerequisites. |
+| v2.0.0 (proposed) | Evaluate optional Wire v2 on selected links. Keep Wire v1 Direct as the default. Each recovery mode needs design approval and independent evidence before release. |
 
 ## v2 — reserved interface points only
 
-The PRD reserves two **in-house** egress modes for lossy/long-haul leased lines.
-They are **design-only** today — the branches return `error.NotImplemented` and no
-code is authorized until the maintainer signs off on the design RFC
-([`docs/v2-reliability-rfc.md`](https://github.com/jamiesun/subnetra/blob/main/docs/v2-reliability-rfc.md)):
+The [reliability RFC](https://github.com/jamiesun/subnetra/blob/main/docs/v2-reliability-rfc.md)
+is a design draft. Today only Direct ships. Both reserved modes in
+`src/reactor.zig` return `error.NotImplemented`. Their source names and
+1428-byte placeholder do not define configuration syntax or a usable MTU.
 
-| Mode | Idea | Reserved inner MTU (not a path guarantee) |
+### Choosing a transport
+
+| Link and application | Direction | What to measure |
 |---|---|---|
-| `kcp_arq` | Arena-based selective-repeat ARQ to absorb small, sporadic leased-line loss (no `ikcp.c` — in-house) | 1428 |
-| `fec_xor` | Forward error correction (naïve 4:1 XOR is known to be inadequate; the real design must do better) | 1428 |
+| Management, constrained routers, high-throughput sites or applications already meeting their deadlines | Keep Wire v1 Direct (`raw_direct`) | Goodput, CPU, memory and interaction latency |
+| Residual loss on a high-RTT path with spare bandwidth, such as remote desktop | Study low-delay FEC first (`fec_xor` reservation) | Frame freezes, timely recovery, parity bytes and delay at low packet rates |
+| Transactions that can still complete after a retry | Study selective ARQ second (`kcp_arq` reservation) | Deadline success, retry cost and the effect on simultaneous SSH traffic |
 
-The reservation points that already exist in the tree:
+### Coexistence requirements
 
-| Reservation | Where it lives |
-|---|---|
-| `EgressMode { raw_direct, kcp_arq, fec_xor }` | `src/reactor.zig` (v2 ⇒ `error.NotImplemented`) |
-| `mtuFor(mode)` → 1452 / 1428 / 1428 | `src/reactor.zig` |
-| `flags` header byte (MUST be `0` in v1, except `KEEPALIVE`) | `src/reactor.zig`, `docs/PROTOCOL.md` |
-| `negotiation_version` (per-config) | `src/config.zig` |
+- Preserve the [Wire v1 contract](wire-protocol.md), original Direct configs
+  and existing management clients. A dual-version binary must interoperate
+  with compatible v1-only peers in either upgrade order.
+- Serve mixed peers on one Hub UDP port. Select the same mode statically at
+  both ends of each link. Relay permitted IP traffic across unlike links.
+  Incompatible ends on **one** link must reject traffic without negotiation
+  or fallback. A software upgrade alone must never enable recovery.
+- Stage and verify one link at a time. Check both binaries and the effective
+  MTU across both hops. Restore Direct on both ends after failure, even if
+  the controller is unreachable. Protect unrelated peers throughout.
 
-Crucially, a v2 mode is selected by **static per-link config**, never by an on-wire
-handshake. The `negotiation_version` / `flags` fields exist for *static* mode
-selection only.
+### Research and release criteria
+
+1. Establish a Direct baseline after correcting routing, PMTU, NAT and
+   congestion issues. Reproduce an application deadline miss. Include clean
+   paths, RTTs of 20/80/150 ms, 1/3/5% random loss and 100–300 ms bursts.
+2. Compare each candidate against Direct under equal load. Include sparse
+   and saturated traffic. Report interaction p95/p99, freezes, deadline misses,
+   goodput, wire overhead, CPU and memory. Reject a mode if improved packet
+   recovery fails to improve the target application within its cost budget.
+3. Test both upgrade orders, mismatches, simultaneous mixed relay, recovery
+   after one-sided restart, and rollback on real daemons. Verify zero recovery
+   buffers on Direct links and measure Direct performance under peer overload.
+4. Publish evidence in the [acceptance matrix](#acceptance-matrix-capability-coverage-matrix)
+   with each implemented capability. All Wire v2 results are currently unverified.
 
 ## Explicit non-goals
 

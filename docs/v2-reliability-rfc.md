@@ -1,322 +1,229 @@
-# RFC: v2 reliability layer (`kcp_arq` + `fec_xor`) — design proposal
+# RFC draft — Wire v2 recovery alongside Wire v1 Direct
 
-> **Status: DRAFT / DESIGN-ONLY — NOT APPROVED, NO CODE AUTHORIZED.**
-> This document proposes *how* the reserved v2 egress modes could be built. It
-> ships **no implementation** and changes **no `src/` behaviour**. Per
-> [`AGENT.md`](../AGENT.md) §2 and §4, v2 code must not begin until the
-> maintainer signs off on this design. The authoritative *what* remains
-> [`docs/subnetra-develop.md`](subnetra-develop.md); the normative v1 wire
-> contract remains [`docs/PROTOCOL.md`](PROTOCOL.md). Where this RFC and either
-> of those disagree, **they win and this RFC is wrong.**
->
-> **Wire-design blocker:** the framing sketches below predate the shipped v1
-> `KEEPALIVE` flag. Their `0x01` ARQ assignment and assumption that v1 drops
-> every nonzero `flags` value are withdrawn; do not implement against them.
-> Neither `negotiation_version` nor the reserved 1428 MTU establishes wire
-> compatibility. Before approval, rebase the sketches on `PROTOCOL.md` §§3, 8–9,
-> authenticate any new mode semantics and test both directions of mixed-version
-> rejection. See the [next-release plan](next-release-plan.md) for the work
-> proposed **before** any new wire mode.
+> **Design only.** Wire v1 Direct is the only shipping transport. The v2
+> branches return `error.NotImplemented`. No v2 packet layout, configuration
+> syntax, mode identifier or MTU has been approved. This document authorizes
+> no implementation. The [PRD](subnetra-develop.md) defines scope and the
+> [Wire v1 specification](PROTOCOL.md) continues to govern every v1 packet.
 
-## 1. Purpose and scope
+## 1. Long-term support and use cases
 
-v1 ships `raw_direct`: a stateless, allocation-free, handshake-free data plane.
-The PRD reserves two **v2** egress modes for lossy/long-haul leased lines, both
-**in-house** (no `ikcp.c`, no third-party FEC):
+Maintain **Wire v1 Direct and Wire v2 side by side**. Direct remains the default
+in future releases, including those that support v2. Continue fixing, testing
+and optimizing Direct. Shipping v2 creates no v1 end-of-life date or requirement
+to migrate a working link.
 
-- `kcp_arq` — arena-based selective-repeat ARQ to absorb the small, sporadic
-  loss of a managed leased line. Inner MTU **1428**.
-- `fec_xor` — forward error correction (the PRD already flags that naïve 4:1 XOR
-  is inadequate; see §7). Inner MTU **1428**.
-
-The interface points already exist in the tree and this RFC builds **only** on
-them — it does not widen the v1 surface:
-
-| Reservation | Where it lives today |
+| Decision | What it controls |
 |---|---|
-| `EgressMode { raw_direct, kcp_arq, fec_xor }` | `src/reactor.zig` (`kcp_arq`/`fec_xor` → `error.NotImplemented`) |
-| `mtuFor(mode)` → 1452 / 1428 / 1428 | `src/reactor.zig` |
-| `flags` header byte, **MUST be 0** in v1 | `src/reactor.zig` `WireHeader`, `docs/PROTOCOL.md` §9 |
-| `negotiation_version` (per-config) | `src/config.zig` `Config` |
+| Software release | Which codecs and modes a binary implements. Upgrading software alone preserves the configured transport. |
+| Configuration schema | Which settings a binary understands. Parsing a file cannot establish remote support. |
+| Wire version | The bytes, key derivation and receive rules for one hop. A v1 decoder accepts only Wire v1. |
+| Transport mode | The statically selected behavior of one Hub–Spoke link in both directions. Each supported mode maps to one wire version. |
 
-**Out of scope (and staying that way):** any on-wire handshake, challenge/
-response, capability exchange, or in-band mode negotiation. See §3.
+Direct (`raw_direct`, Wire v1) forwards independent IP datagrams without
+tunnel retries or parity. Prefer it for management access, constrained routers,
+high-throughput sites and any path already meeting its application targets.
 
-## 2. The constraints any v2 design MUST satisfy
+Consider Wire v2 only on a working path where residual loss causes a measured
+problem. For interactive traffic with spare bandwidth and expensive round trips,
+study low-delay forward error correction (FEC) first. For transactions that
+can still benefit from a retry before their deadline, study selective
+retransmission (ARQ) second. The names `fec_xor` and `kcp_arq` are existing
+source reservations. They do not commit the protocol to a codec, KCP
+interoperability or public configuration strings.
 
-These are not negotiable; they are the iron laws restated as acceptance gates
-for v2. A design that violates any of them is rejected before review.
+Investigate PMTU, queue drops, congestion, routing and NAT first. Keep path
+recovery, port changes and Hub failover independent of the transport choice.
+A failed path cannot carry repair traffic either.
 
-1. **No handshake, ever (iron law #8).** The transport mode of a link is fixed
-   by *static per-link configuration on both ends*. There is no round-trip,
-   no negotiation, no capability probe — not even an optional one.
-2. **Layered zero allocation (iron law #2).** The **data plane** (`reactor`,
-   `crypto`) stays strictly allocation-free: every byte it touches lives in
-   resident memory fixed at startup. Reliability state (retransmit queues,
-   reorder buffers, FEC matrices) may live in an **independent arena** with its
-   own lifecycle, but it **must never** allocate on, borrow from, or grow the
-   data-plane resident line. The `memory_soak` acceptance test (RSS-flat under
-   load) must stay green with a v2 link saturated.
-3. **Single-threaded, lock-free (iron law #3).** No threads, no locks. ARQ
-   timers are serviced from the one epoll loop (a timerfd or the epoll timeout),
-   never a worker thread.
-4. **Stealth preserved (iron law #4).** No new magic numbers in ciphertext. The
-   reliability framing lives **inside** the AEAD-sealed body (§5), so the
-   on-wire cleartext bytes a probe can see do not grow a recognizable fingerprint
-   beyond what v1 already exposes.
-5. **No nonce reuse, anti-replay intact (iron law #5).** Retransmissions are
-   **fresh datagrams** with a fresh crypto `seq`/nonce; the ARQ sequence number
-   is a *separate* inner space (§5). The existing sliding-window anti-replay on
-   the crypto `seq` is unchanged and must keep passing.
-6. **v1 interop is fail-closed, never silent corruption.** A v1 peer that
-   receives a v2-framed datagram **drops it** (it already drops `flags != 0` —
-   `decodeIngress` in `src/reactor.zig`). A misconfigured mixed link therefore
-   *stops passing traffic loudly* (drop counters climb) instead of mis-decoding.
-7. **Size budget holds (iron law #6).** The static binary stays ≤ 512 KB with
-   v2 compiled in. ARQ/FEC code must be small; this is a design pressure, not an
-   afterthought.
+## 2. Compatibility contract
 
-## 3. Mode selection without a handshake
+The following are requirements for future implementations. Only the first row
+is available today. A dual-version endpoint explicitly implements both codecs.
+Assume matching peer identities, keys, header masking and compatible network
+settings. The [historical release boundaries](deployment.md) still apply.
 
-Mode is a property of a **link** (a `peers[]` entry), chosen identically on both
-ends by configuration, and is **never** discovered from the wire.
-
-Proposed config surface (additive, defaulting to today's behaviour):
-
-```jsonc
-{
-  "peers": [
-    {
-      "id": 3,
-      "endpoint": "203.0.113.3:18020",
-      "allowed_src": "10.0.0.3/32",
-      "psk": "…64 hex…",
-      "transport": "raw_direct"   // NEW, optional; default "raw_direct"
-      // future: "kcp_arq" | "fec_xor"
-    }
-  ]
-}
-```
-
-- `transport` defaults to `raw_direct`, so **every existing config is byte-for-
-  byte unchanged** and keeps the v1 data plane.
-- Both ends of a link **MUST** set the same `transport`. There is no negotiation
-  to reconcile a mismatch; a mismatch is an operator error surfaced as drops.
-- `negotiation_version` stays the config-level gate it is today; bumping it is
-  how a future *config schema* change is fenced, still with no on-wire effect.
-- `Reactor.mode` (today a single per-reactor field) becomes **per-peer**: the
-  egress path already selects the peer by policy `target`/`key_id`, so it selects
-  that peer's `transport` at the same point. `egress(mode, …)` keeps its shape.
-
-### Withdrawn wire-signalling sketch: the `flags` byte (predates `KEEPALIVE`)
-
-`flags` is the *receiver's local decode hint*, set deterministically from the
-**sender's** statically-configured mode — not a negotiation field:
-
-| `flags` value | Meaning | v1 receiver |
+| Hub configuration for this peer | Spoke configuration | Required outcome |
 |---|---|---|
-| `0x00` | `raw_direct` (v1) | accept |
-| `0x01` | `kcp_arq` body framing (proposed) | **drop** (`flags != 0`) |
-| `0x02` | `fec_xor` body framing (proposed) | **drop** (`flags != 0`) |
+| v1-only binary, Direct | v1-only binary, Direct | Existing v1 behavior |
+| Dual-version binary, Direct | v1-only binary, Direct | Bidirectional v1 traffic with the original config |
+| v1-only binary, Direct | Dual-version binary, Direct | Same result with Spoke upgraded first |
+| Dual-version binary, Direct | Dual-version binary, Direct | Byte-compatible v1, no recovery queues |
+| Wire v2 FEC | Wire v2 FEC, compatible parameters | Bidirectional FEC on this link only |
+| Wire v2 ARQ | Wire v2 ARQ, compatible parameters | Bidirectional ARQ on this link only |
+| Direct | Any Wire v2 mode | Reject in both directions |
+| Any Wire v2 mode | Direct | Reject in both directions |
+| Wire v2 FEC | Wire v2 ARQ, or the reverse | Reject in both directions |
+| Same v2 mode | Incompatible decoding parameters | Reject the configuration pair and reject incompatible frames |
 
-Because a v1 receiver drops any non-zero `flags`, a v2 sender talking to a v1
-peer is *fail-closed*. A v2 receiver still authenticates first and selects the
-peer by `key_id` exactly as in v1; `flags` only tells it which **inner** decoder
-to run **after** the AEAD opens. A tampered `flags` selects the wrong inner
-decoder on already-authenticated plaintext → it cannot escalate privilege, only
-self-corrupt that one datagram.
+An omitted mode means Direct. An explicitly unknown or unsupported mode must
+fail validation in a future binary. Check both binaries and the exact proposed
+configurations before activation. Some old readers ignore unknown fields and
+others reject them. Neither a successful parse nor `negotiation_version`
+proves that a binary implements the requested transport.
 
-> **Open question (Q1):** `flags` is cleartext, so a distinct value is a faint
-> traffic fingerprint, in slight tension with iron law #4's "stealth". The
-> alternative is to keep `flags = 0` and have the receiver infer the inner
-> framing purely from the peer's configured `transport` (it already looks the
-> peer up by `key_id` before decode). That is *more* stealthy but loses the
-> fail-closed-against-v1 property. The reserved-field intent in `PROTOCOL.md` §9
-> favours using `flags`; **maintainer to confirm** which property wins.
+There is no handshake, capability probe, automatic mode switch or silent
+downgrade. A mismatched datagram must be dropped without a reply, payload
+delivery, endpoint migration or commitment of peer session or recovery state.
+Count drops locally. Do not infer a specific mismatch or blame an individual
+peer from unauthenticated input.
 
-## 4. Where the layer sits (data-plane integration)
+## 3. One Hub, independent links
 
-```
-TUN read ─▶ policy match ─▶ egress(peer.mode, pkt)
-                                 ├─ raw_direct: seal → sendto              (v1, unchanged)
-                                 ├─ kcp_arq:    arq.onEgress(pkt) ──▶ [arena] enqueue,
-                                 │                                  emit segment(s):
-                                 │                                  seal(reliab_hdr ++ pkt) → sendto
-                                 └─ fec_xor:    fec.onEgress(pkt) ──▶ emit data + parity
-UDP read ─▶ select peer by key_id ─▶ decodeIngress (auth + anti-replay)   (v1, unchanged)
-                                 └─ if flags!=0: inner decode in [arena]
-                                       ├─ kcp_arq: arq.onIngress(plain) → ack/reorder → deliver in-order to TUN
-                                       └─ fec_xor: fec.onIngress(plain) → recover/deliver to TUN
-epoll timeout / timerfd ─▶ arq.tick(now): RTO scan → retransmit from [arena] queue
-```
+A dual-version Hub must serve Direct, FEC and ARQ peers concurrently on
+the **same UDP listening port**. Preserve existing multi-port operation and
+the mesh-wide masking setting. Each peer has one configured wire version and
+mode at a time. Bound peer selection work with masking enabled. The default
+v1 header is masked, so the first received byte alone cannot select a codec.
+Do not retry an invalid frame under a weaker or different mode.
 
-Key properties:
-
-- The **outer** crypto path (`encodeEgress`/`decodeIngress`, nonce, anti-replay)
-  is **untouched**. v2 wraps an inner reliability header around the IP packet
-  *before* sealing and unwraps it *after* opening. The crypto layer never learns
-  about ARQ/FEC.
-- All reliability state is reached through a per-peer handle that owns an
-  **arena**; the reactor's resident buffers are not involved beyond the single
-  scratch buffer already used to build one datagram.
-- The timer is the **existing** epoll loop: `epoll_wait` gains a finite timeout
-  equal to the nearest ARQ RTO deadline (or a timerfd registered like the UDS
-  fd). No new thread (iron law #3).
-
-## 5. Inner reliability framing (kcp_arq)
-
-The reliability header is **plaintext inside the AEAD body**, i.e. it is sealed
-and authenticated with the IP packet and is invisible on the wire:
-
-```
-outer (cleartext) : [ version=1 | flags=0x01 | key_id | epoch | crypto_seq ]   ← v1 header, unchanged
-AEAD-sealed body  : [ reliab_hdr | inner IP packet ]  ++  tag
-                      └─ reliab_hdr (proposed, compact):
-                         u8  type     (0=DATA, 1=ACK, 2=DATA+piggyback-ACK)
-                         u8  rsvd     (0)
-                         u32 arq_seq  (per-link send sequence; retransmits REUSE it)
-                         u32 arq_una  (cumulative ACK: next expected seq)
-                         u16 wnd      (receiver free window, segments)
-                         [ SACK block(s): u32 begin, u32 end ]   (optional, type-tagged)
+```text
+Spoke A (Direct) <-- Wire v1 --> Hub <-- Wire v2 FEC --> Spoke B
+                                  |
+                             Wire v2 ARQ
+                                  |
+                               Spoke C
 ```
 
-Why this shape:
+For A to B, the Hub validates A's datagram, checks source ownership and
+routing policy, then encodes the permitted IP packet for B's link. In reverse
+it completes recovery on B's hop before applying the same IP checks and
+sending Direct to A. Preserve no-reflection rules, LAN grants and local
+delivery. Keep parity, acknowledgments and recovery state on their own hop.
+FEC on B's link cannot recover a packet lost on A's Direct link.
 
-- `arq_seq` is a **separate space** from the crypto `seq`. A retransmit reuses
-  `arq_seq` but is sent in a brand-new datagram with the next `crypto_seq`, so
-  **no nonce is ever reused** and outer anti-replay still drops genuine outer
-  duplicates. Inner dedup/reorder is keyed on `arq_seq` after decryption.
-- ACKs ride as their own small datagrams or piggyback on reverse DATA. ACK
-  datagrams are still fully sealed (no cleartext control packets).
-- Selective-repeat with a cumulative `una` + optional SACK keeps the retransmit
-  set tight under the bursty loss a leased line actually exhibits.
+Keep overlay addresses, peer IDs, routes, exports and the per-link PSK
+management model independent of transport. No additional public listener,
+controller in the forwarding path or change to application addresses is
+required. Preserve existing local control requests and old status readers.
+Expose additional diagnostics through compatible, bounded responses.
 
-### Algorithm sketch (selective-repeat ARQ)
+## 4. Wire design constraints
 
-- **Send:** assign `arq_seq`, copy the segment into the arena send queue with a
-  send timestamp, transmit. Flow/congestion bounded by a fixed `wnd` (no dynamic
-  growth → bounded arena).
-- **Receive:** authenticate (outer, unchanged) → read `reliab_hdr` → if in
-  window, insert into the arena reorder buffer; advance and deliver any now-
-  contiguous run to the TUN in order; schedule/coalesce an ACK.
-- **RTO:** `tick(now)` walks the send queue; segments older than `rto`
-  retransmit (new `crypto_seq`). `rto` from a smoothed RTT (Jacobson/Karn),
-  clamped to `[rto_min, rto_max]`; Karn's algorithm excludes retransmitted
-  samples. Bounded retries → then surface a drop counter (no infinite buffering).
-- **Bounded memory:** send queue ≤ `wnd` segments; reorder buffer ≤ `wnd`
-  segments; both pre-sized in the arena at link setup. A full window applies
-  backpressure (drop-newest + counter), never an allocation.
+The earlier v1-flags framing sketch is withdrawn. **Do not reuse v1 bit
+`0x01` for ARQ.** It already denotes a one-way, empty, unacknowledged
+keepalive. All other v1 flag bits remain zero. Preserve v1's header, empty
+AEAD associated data, key schedule, masking, send bytes and accept/drop
+decisions, including its existing known-answer vectors.
 
-> **Open question (Q2):** exact `wnd`, `rto_min/max`, and SACK on/off are
-> tuning, not contract. Proposal: start with a small fixed `wnd` (e.g. 256
-> segments) and cumulative-ACK only; add SACK behind the same `flags=0x01`
-> framing only if measurements justify it. **Maintainer to set targets.**
+Wire v2 requires a distinct wire version, version-separated keys and
+authenticated version, frame type, mode and any parameters that affect
+decoding. Preserve ChaCha20-Poly1305 and the per-link 256-bit PSK model.
+Review whether existing PSKs can be retained during a mode change before
+publishing a migration plan. The exact encoding and authentication coverage require separate
+review. Keep independent per-link keys, authenticated encryption, a fresh
+crypto sequence for every transmission, epoch handling and anti-replay.
+Maintain separate receive and recovery state per peer, direction and
+applicable session. Never carry replay windows, pending repairs or cached
+session keys across a mode change.
 
-## 6. MTU accounting
+The following are **logical roles**. No numeric assignments are reserved here.
 
-The reserved v2 inner MTU is **1428**. Its origin is `raw_direct` 1452 − 24,
-i.e. it budgets a **24-byte** inner reliability header (the size of a classic
-KCP segment header) against the v1 raw inner MTU. But that 1452 is itself the
-"headroom" figure: on a plain 1500 underlay the real raw-direct inner ceiling is
-`1500 − 28 (outer IPv4+UDP) − 20 (v1 wire header) − 16 (AEAD tag) = 1436` (see
-`PROTOCOL.md` §8). Subtracting the inner reliability header from the **real**
-ceiling gives:
+| Role | Receiver behavior |
+|---|---|
+| Data | Process the IP datagram under the configured mode, then enforce normal source and route checks, including for reconstructed packets. |
+| Keepalive | Maintain NAT reachability without a reply or IP delivery. |
+| FEC repair | Use authenticated repair information within its bounded group or window. Never route it as IP. |
+| ARQ acknowledgment | Update only the matching sender's outstanding data. Never acknowledge keepalives or establish a session. |
 
-```
-1500 − 28 (outer IP/UDP) − 20 (v1 wire header) − 16 (AEAD tag)
-     − reliab_hdr (12–24 B, §5) = 1412 … 1424 on a 1500 underlay
-```
+Separate the identity of a recoverable datagram from the crypto sequence.
+A retry retains its recovery identity but uses a fresh crypto sequence.
+Deduplicate originals, repairs and late retries before IP delivery. Specify
+restart, expiry, reordering, sequence wrap and late-frame behavior before
+freezing the format. A missing repair or ACK must never stall unrelated flows.
 
-So the inherited **1428 literal is optimistic** against the *current* 20-byte
-wire header (the #14 session epoch and #34 key_id selector enlarged it since the
-reserved value was chosen). This must be reconciled before coding: re-derive a
-canonical v2 inner MTU from the real overhead, make `mtuFor()` and
-`--print-network-plan` agree with it, and freeze it into the v2 conformance
-vectors. A smaller, honest value is preferred over a literal that silently
-fragments at the boundary.
+## 5. Recovery and resource limits
 
-> **Open question (Q3):** confirm the canonical v2 inner MTU given the 20-byte
-> wire header plus the chosen reliability header. The RFC recommends *computing*
-> it from real overhead rather than inheriting the stale 1428 literal.
+- **FEC first.** Send original traffic promptly. Bound both group size and
+  time to emit repair data, including for sparse input. Compare simple XOR
+  as a baseline with low-delay alternatives under bursts. One parity packet
+  cannot recover two missing data packets in the same XOR group.
+- **Selective ARQ second.** Bound the retry count, lifetime and outstanding
+  bytes. Deliver usable IP datagrams independently. No tunnel-wide ordered
+  stream or indefinite wait for a missing packet. Measure interaction with
+  inner TCP and QUIC recovery.
+- **Load limits.** Account for parity, retries and feedback in the link
+  budget. Limit extra bytes and work per peer and across the Hub. Stop
+  excess repairs at the configured limits and count expirations and drops.
+  Test saturated links and competing traffic. A fixed memory window alone
+  cannot prevent congestion. Keep traffic shaping external.
+- **Direct isolation.** Allocate zero recovery buffers for Direct peers.
+  Keep the packet path allocation-free and use separate, bounded recovery
+  arenas. Limit timer and repair work per event-loop turn. Preserve the
+  single thread, zero dependencies and Linux static ReleaseSmall size budget.
+  One impaired peer must not starve Direct traffic or local control.
 
-## 7. `fec_xor` re-evaluation (the PRD's own warning)
+## 6. MTU and mixed paths
 
-`docs/subnetra-develop.md` already records that **4:1 XOR only recovers exactly
-one loss per 5-packet group and is useless against bursty loss** — which is the
-loss pattern that actually matters. This RFC does **not** propose shipping naïve
-4:1 XOR. Options, in increasing order of capability/cost:
+Compute the usable inner MTU for each direction from the measured underlay
+PMTU and the largest applicable encapsulation overhead. Include outer IP,
+UDP, wire header, authentication tag, mode metadata and any padding.
+Verify that repair and feedback frames also fit. Keep configuration checks,
+network plans, host interfaces and controller recommendations consistent.
 
-1. **Interleaved XOR** — spread each parity group across time so a burst hits at
-   most one member per group. Cheap, small code, but adds latency proportional
-   to the interleave depth.
-2. **Adaptive redundancy** — vary parity ratio from measured loss. More
-   effective, but needs a loss estimate fed back — and any feedback path risks
-   drifting toward a "negotiation". Must stay one-way (sender-driven from its own
-   observed ACK/loss), never a handshake.
-3. **In-house Reed–Solomon-style coding** — real burst tolerance, but the
-   largest code/size cost and the highest risk against the ≤512 KB budget.
+For an IPv4 underlay of 1500 bytes, v1 allows 1436 inner bytes
+(`1500 - 20 - 8 - 20 - 16`). If a future mode adds 24 bytes with all other
+sizes unchanged, that hop would allow 1412. This is an example. The existing
+1428 reservation is **not** a v2 deployment value.
 
-**Recommendation:** treat `fec_xor` as **lower priority than `kcp_arq`** and
-gate it on a separate follow-up RFC once ARQ is proven. For most leased-line
-loss, ARQ retransmission is the right tool; FEC is a latency-vs-bandwidth trade
-that should be justified by measurement before any code. Keep the `fec_xor`
-reservation (do not delete it), but do not design its wire framing in this RFC
-beyond reserving `flags=0x02`.
+For A → Hub → B, take the smaller effective inner limit of the two hops.
+Calculate the reverse direction independently. In the example, a 1436-byte
+packet from A cannot cross a 1412-byte egress intact. Advertise a safe common
+MTU where needed or provide tested path MTU handling. Do not rely on outer
+fragmentation. Test the limit and one byte above it in both directions,
+including PPPoE and a smaller second hop. Reject unsafe plans before rollout.
 
-> **Open question (Q4):** is FEC wanted at all for the target leased-line
-> profile, or does ARQ alone meet the goal? **Maintainer to decide** before any
-> FEC design work.
+## 7. Upgrade, activation and rollback
 
-## 8. Test plan (TDD, written before code)
+This is a future deployment requirement. There is no v2 switch today.
 
-Following the PRD's TDD discipline, v2 lands test-first. No v2 branch returns
-anything but `NotImplemented` until its tests exist and fail first.
+1. Save the working binaries, configurations and MTU plans for both ends.
+   Establish independent recovery access or a local rollback deadline at
+   each end in case the management path is the link being changed.
+2. Upgrade software in either order with unchanged Direct settings. Verify
+   real bidirectional traffic and existing management clients after each step.
+3. Select one link. Verify actual mode support on both ends, paired decoding
+   parameters, resource bounds, route MTUs and rollback readiness. Stage and
+   validate both configurations before changing either end.
+4. Coordinate activation on that link only. Expect a possible interruption
+   while the ends disagree. Preserve unrelated peers and measure their traffic.
+   Confirm both directions with small and full-size traffic, an application
+   exchange and a relay across different modes. Local TX or inbound activity
+   alone cannot establish success.
+5. On timeout, partial activation, controller loss during an incomplete change
+   or failed checks, restore both saved configurations and MTUs locally.
+   Verify Direct service and unaffected peers before declaring recovery.
+   Restore old software only with an old-reader-compatible configuration.
+   An explicit operator rollback follows the same checks.
 
-**Unit (pure logic, `zig build test`):**
-- ARQ state machine in isolation (fake clock): in-order delivery; reorder within
-  window; duplicate `arq_seq` dropped; cumulative ACK advances `una`; RTO fires
-  and retransmits with a *new* crypto seq; bounded window applies backpressure
-  with **zero allocation after setup** (assert via a failing allocator wired to
-  the data-plane line).
-- Karn/Jacobson RTT/RTO math (monotonic, clamped).
-- Framing round-trip: `reliab_hdr` encode/decode is endian-stable (same
-  discipline as `encodeEgress`).
+Subgrid may coordinate configuration, review and diagnostics. Running links
+must remain usable without it. Report configured mode, original losses,
+repairs, late drops, extra bytes and recovery delay separately where measurable.
+Mark unknown observations explicitly.
 
-**Conformance vectors (`tests/protocol-vectors.json`, `zig build vectors`):**
-- Extend the golden with v2 framing **only once the wire bytes are frozen**, via
-  the same generate-from-live-code + drift-sentinel mechanism v1 uses
-  (`src/protocol_vectors.zig`, `protocol_conformance.zig`). A v2 framing change
-  must move the golden, exactly like v1.
+## 8. Decisions and evidence required before release
 
-**Integration (`test/integration/run.sh`, privileged netns):**
-- A `kcp_arq` link under `netem loss` delivers **in order with full recovery**
-  where today's `raw_direct` resilience test only asserts "keeps flowing,
-  lossy" — the new scenario asserts *no application-visible loss* under the same
-  impairment.
-- The existing `memory_soak` scenario re-run with a saturated `kcp_arq` link
-  must stay **RSS-flat** (proves the arena never leaks into the data-plane line).
-- A **mixed-mode** link (one end `raw_direct`, one end `kcp_arq`) must *fail
-  closed*: no delivery, `udp:auth_or_invalid`/drop counters climb, no crash.
+Before writing v2 code, obtain maintainer approval for the chosen use case,
+wire layout, authenticated fields, key separation, masked peer selection,
+per-mode parameters, recovery deadlines, memory and bandwidth ceilings,
+MTU handling and coordinated rollback. Define measurable acceptance thresholds
+before trials. FEC and ARQ each need an independent decision.
 
-## 9. Rollout / non-goals
+The [roadmap](../docs-site/en/src/reference/roadmap.md#v2--reserved-interface-points-only)
+sets the experiment order. Future implementation changes must add real E2E
+tests and evidence to its acceptance matrix. No v2 evidence exists today.
 
-- **Phased:** `kcp_arq` first, fully proven (unit + vectors + netns), before any
-  `fec_xor` work. `fec_xor` gets its own RFC (§7).
-- **Default stays v1:** absent `transport`, every link is `raw_direct`. v2 is
-  strictly opt-in per link.
-- **Non-goals:** no handshake; no dynamic mode switching; no congestion control
-  beyond a fixed window in the first cut; no deletion of the v2 reservation
-  points; no third-party libraries.
-
-## 10. Decisions required from the maintainer (before any code)
-
-- **Q1** — `flags`-signalled framing (fail-closed vs v1) **vs.** `flags=0`
-  config-inferred framing (more stealthy). §3.
-- **Q2** — ARQ window / RTO bounds and whether SACK is in the first cut. §5.
-- **Q3** — canonical v2 inner MTU given the current 20-byte header. §6.
-- **Q4** — is `fec_xor` in scope at all for the target loss profile, or ARQ-only?
-  §7.
-- **Go/No-Go** — approve `kcp_arq` to proceed *test-first*, or revise scope.
-
-Until these are answered and this RFC is approved, the v2 egress branches stay
-`error.NotImplemented` and no v2 code is written.
+- Keep v1 sender, receiver and masked vectors unchanged. Add separate v2
+  vectors and negative cases for incompatible versions, modes and parameters.
+  Verify silent rejection without state changes. With a deterministic clock,
+  cover expiry, late originals, retransmission identity, duplicate suppression,
+  window exhaustion and reset after a peer restart.
+- Exercise every pairing in §2 with real daemons, both upgrade orders,
+  simultaneous mixed relay on one port, masking on and off, one-sided restart,
+  NAT rebinding, duplicates, delayed repairs and loss of management access.
+- Test owner and unrelated principals for control changes. Inject failure at
+  each activation step and verify restoration of files, MTUs and live traffic.
+- Compare Direct alone with Direct beside saturated recovery peers. Measure
+  throughput, interaction p95/p99, CPU, memory, control latency and binary size.
+  Require bounded memory under sustained loss and no recovery allocation on
+  Direct. Publish application results and costs for each supported mode.

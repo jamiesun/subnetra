@@ -15,7 +15,7 @@ Subnetra is a virtual Layer-3 adaptive networking tool written in **pure Zig (pi
 2. **Single-threaded event-driven reactor.** Threads are strictly forbidden. Must be built on Linux epoll edge-triggered (`EPOLLET`) async multiplexing of `TUN_FD`, `UDP_FD`, and `UDS_FD`. Because the whole process is single-threaded, **there is no data-plane/control-plane concurrency, and introducing any lock is forbidden**; policy hot updates happen via atomic pointer swap (see the RCU model below).
 3. **Fully stateless obfuscation.** Transport packets use ChaCha20-Poly1305 full encryption. Ciphertext must contain no fixed magic numbers. Peer authentication failure must result in a silent Drop — never reply with a TCP Reset or ICMP message — achieving physical invisibility to external probes.
 4. **Transport-security iron law (keys / nonce / anti-replay).** The tunnel's lifeline; must land in v1, cannot be deferred.
-   - **Keys:** v1 uses **private per-peer pre-shared keys (per-peer PSK, issue #13)**: every `peers[]` entry carries its own `psk` field (32 bytes, 64 hex chars); there is no mesh-wide top-level `psk` any more (a legacy config still carrying a top-level `psk` is rejected with `InvalidPsk`). One private key per hub link; link keys are still derived via `deriveLinkKey(peer_psk, from_id, to_id)`, so compromising one spoke's PSK cannot derive or forge any other link. Reusing the same PSK across multiple peers is rejected with `DuplicatePsk`. **Handshake-freedom is a permanent design constraint (see `AGENT.md` iron law #8): this protocol performs no connection-establishment round-trip and no session negotiation.** The negotiation-version fields reserved in the v1 header and config structure exist only for future **static per-link configuration selection** of transport modes — never for an on-wire handshake.
+   - **Keys:** v1 uses **private per-peer pre-shared keys (per-peer PSK, issue #13)**: every `peers[]` entry carries its own `psk` field (32 bytes, 64 hex chars); there is no mesh-wide top-level `psk` any more (a legacy config still carrying a top-level `psk` is rejected with `InvalidPsk`). One private key per hub link; link keys are still derived via `deriveLinkKey(peer_psk, from_id, to_id)`, so compromising one spoke's PSK cannot derive or forge any other link. Reusing the same PSK across multiple peers is rejected with `DuplicatePsk`. **Handshake-freedom is a permanent design constraint (see `AGENT.md` iron law #8): this protocol performs no connection-establishment round-trip and no session negotiation.** The config field `negotiation_version` is separate from the wire header. Future modes require **static per-link configuration** on both ends.
    - **Nonce:** ChaCha20-Poly1305 in a FixedBuffer setting **absolutely forbids fixed or reused nonces**, or the authentication guarantee collapses on the spot. Each endpoint maintains an independent 64-bit monotonically increasing counter as the nonce source, incremented on every send, eliminating cross-session reuse.
      - **Session epoch / boot nonce (issue #14, shipped):** No disk persistence (iron law: no persisted state). At startup the daemon samples `boot_epoch = CLOCK_REALTIME nanoseconds` (u64) once and derives a **per-session key** `session_key = Blake2b256(link_key, "subnetra-v1-session" || epoch_be)`. Every restart yields a fresh session key, so the sequence number can safely restart at 1 without ever repeating a historical `(key, nonce)` pair. `boot_epoch` travels with every packet (8 bytes, no handshake): the receiver derives the matching key statelessly per epoch and applies a **forward-only** ruling — a larger (later) epoch, once authenticated, supersedes the old session and **resets the anti-replay window** (fixing the availability bug where a one-sided restart left the window ahead and rejected new traffic); a smaller epoch is dropped outright (blocking cross-epoch replay of retired sessions). Authentication always completes before any receive state is mutated; a forged high epoch cannot poison the session.
      - **Fail-closed:** An unavailable clock, or a wall clock reporting earlier than 2024-01-01 (no RTC / not NTP-synced), is treated as a fatal error and the daemon refuses to start, avoiding a 0/too-low, collision-prone epoch.
@@ -58,10 +58,22 @@ The system uses a **hub-and-spoke (star) topology**. An overseas relay node acts
 
 - [ ] **Async TUN attachment:** Open `/dev/net/tun` via raw syscalls, instantiate the virtual NIC with ioctl, set `O_NONBLOCK`.
 - [ ] **epoll blind-forwarding engine:** Uniformly schedule `TUN_FD` and the external `UDP_FD`, drain the kernel buffer in a loop with `MSG_DONTWAIT`, and precisely catch and handle `EWOULDBLOCK`.
-- [ ] **Adaptive multi-mode flow control (interface reserved, phased delivery):** All egress goes through a single `egress(mode, pkt)` dispatch (tagged union / vtable); adding a mode only adds a branch and never touches the main loop.
-  - **v1 (must ship)** `raw_direct`: skip all retransmission, MTU 1452 bytes.
-  - **v2 (roadmap; interface reserved, branch returns `error.NotImplemented` for now)** `kcp_arq`: an **in-house** arena-based ARQ in the control/reliability arena (never vendoring ikcp.c or other third-party C — their internal malloc conflicts with the zero-allocation iron law), absorbing minor leased-line loss, MTU 1428 bytes.
-  - **v2 (roadmap)** `fec_xor`: in-house forward error correction. Note: 4:1 XOR only recovers "exactly 1 loss per 5 packets" and is useless against burst loss; the v2 design must re-evaluate the coding strategy (higher redundancy or interleaving).
+- **Long-term transport support.** Maintain and optimize Wire v1 Direct
+  (`raw_direct`) as the default across software releases. Preserve its independent
+  datagrams, zero recovery queues and [wire contract](PROTOCOL.md). Retain
+  the single `egress(mode, pkt)` dispatch boundary for all modes. On a
+  1500-byte IPv4 path the safe inner MTU is 1436 bytes.
+- **Wire v2 research, design only.** Study low-delay FEC first and selective
+  ARQ second. Keep the existing `fec_xor` and `kcp_arq` reservations.
+  Neither mode is implemented. Use only in-house recovery logic and isolated,
+  bounded arenas. Preserve Direct performance and the single-threaded reactor.
+- **Future coexistence.** A dual-version Hub must support concurrent v1 and
+  v2 links on one UDP port and relay permitted IP traffic between them.
+  Keep the transport static per link, with matching settings at both ends.
+  Require old-config compatibility, both upgrade orders, strict rejection
+  of mismatched links, safe mixed-path MTUs and independent rollback.
+  The [reliability RFC](v2-reliability-rfc.md) details the proposed design
+  and approval requirements.
 
 ### Module 2: Multi-subnet command-line policy engine (Policy Engine & CLI)
 
@@ -90,7 +102,8 @@ The AI agent must proceed through the following atomic tasks in order, in **TDD 
 - [ ] **Task 7 (control-plane UDS):** Write `uds.zig`. Create the local Unix-domain-socket listener and a string tokenizer; rebuild the policy tree in an arena, then call `policy.zig`'s atomic swap interface (lock-free injection).
 - [ ] **Task 8 (control tool):** Write `subnetra.zig`. Implement the minimal branch logic that packs terminal command-line arguments into a text stream and throws it at the main process over UDS.
 
-> **Phasing note:** v1 delivers only the `raw_direct` data plane + PSK encryption + anti-replay + RCU hot-updated policy. `kcp_arq` / `fec_xor` are the v2 roadmap — only the `egress` branch and the header negotiation field are reserved; they are not implemented in v1. **There is no handshake on the roadmap — any transport mode is selected by static per-link configuration (iron law #8), never negotiated on the wire.**
+> **Phasing note.** Direct is the only shipping mode. Both v2 reservations
+> return `error.NotImplemented`. No handshake or on-wire negotiation is planned.
 
 ## 5. TDD Test Cases & Acceptance Criteria
 
