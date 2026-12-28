@@ -1,8 +1,10 @@
 # Recovery after one-way UDP loss
 
-Subnetra v0.13.0 includes the telemetry planned for v0.12.0 and supervised
-recovery. Extract `subnetra-v0.13.0-spoke-recovery.tar.gz` and run the
-installation commands from the extracted directory.
+Extract `subnetra-v0.13.1-spoke-recovery.tar.gz` and run the installation
+commands from the extracted directory. To upgrade from v0.13.0, replace
+the separately installed watcher and restart its supervisor after checking
+for pending recovery. Keep the existing journal and cooldown. Updating the
+daemon alone leaves the old probe timing in place.
 The optional [watcher](../deploy/subnetra-watch.py) runs on a single spoke.
 It needs no management server. No background probes, path manager or new
 handshake run in the Zig daemon. Wire v1 and the four existing control
@@ -119,11 +121,25 @@ macOS route restoration.
 
 ## Failure and recovery semantics
 
-The watcher runs two interface-bound pings concurrently about once per
-second with a 700 ms reply timeout. It requires three consecutive failed
-rounds after a healthy baseline. Gaps over five seconds, status failures or
-identity changes invalidate the baseline. Any successful reply cancels the
-streak. A final pair of probes and witness check precede activation.
+The watcher runs two interface-bound pings concurrently with a 700 ms
+reply window. The v0.13.0 release archive samples about once per second.
+On macOS the v0.13.1 watcher samples healthy paths every 500 ms. It sets
+`ping -c 1 -i 0.02` to avoid the extra one-second send interval Darwin
+otherwise waits on loss. Each target still gets one
+request per round. When a suspect round overruns its period, the next
+round starts immediately. Linux scheduling is unchanged.
+
+The watcher requires three consecutive failed rounds after a healthy
+baseline. Gaps over five seconds, status failures or identity changes
+invalidate the baseline. Any successful reply cancels the streak. A final
+pair of probes and witness check precede activation.
+
+In v0.13.1, `attempt.detection_ms` starts at the first missed
+probe pair. The `recovered` event reports `recheck_ms` through configuration
+replacement, `restart_ms` through service and route setup, and `verify_ms`
+through successful traffic checks and journal completion. These timings
+exclude the wait for the first sample. Measure end-to-end recovery from
+fault injection until a new endpoint answers a round trip at the Hub.
 
 Only the two numeric tokens in `listen_ports` trade places. Candidate files
 are private, validated with `--check`, synced and renamed in the same
@@ -168,6 +184,16 @@ send, one failed target, a missing TCP witness, concurrent watchers, both
 ports lost, exact rollback and restored connectivity. The PMTU check runs
 on a separate UDP port. The native client test can run unprivileged on macOS
 against a private fixture.
+
+### macOS one-way loss trial, 2026-12-28
+
+In a live Mac Studio trial with the v0.13.0 daemon, the v0.13.1 watcher
+restored a Hub-verified round trip in **4.419 s**. The original watcher
+took **9.249 s** in the earlier trial. Both measurements started just
+before the Hub began dropping the active source port. Reverse traffic
+continued and the drop rule remained active through verification. The
+trials used opposite port orders and one sample per script. Timing will
+vary with the network, sample alignment and the local restart hook.
 
 ### Development evidence, 2026-12-28
 
