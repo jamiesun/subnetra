@@ -149,12 +149,25 @@ def command(argv, **kwargs):
 
 
 def ping(tun, address):
-    flags = ['-b', tun, '-W', '700'] if sys.platform == 'darwin' else ['-I', tun, '-W', '0.7']
+    # Darwin waits one send interval before its final reply window, even
+    # with -c 1. Shorten that interval without sending more packets per probe.
+    flags = (['-b', tun, '-i', '0.02', '-W', '700'] if sys.platform == 'darwin'
+             else ['-I', tun, '-W', '0.7'])
+    # On macOS, waiting on pipe EOF avoids timed waitpid polling after ping
+    # exits. Output is bounded by -c 1 and never interpreted as a reply.
+    output = sp.PIPE if sys.platform == 'darwin' else sp.DEVNULL
     result = sp.run(['ping', '-n', '-c', '1', *flags, address], timeout=2,
-                    stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+                    stdout=output, stderr=sp.DEVNULL)
     # Tool/config errors must never be counted as lost replies.
     require(result.returncode in (0, 2 if sys.platform == 'darwin' else 1))
     return result.returncode == 0
+
+
+def poll_delay(state, elapsed):
+    if sys.platform == 'darwin' and state in ('healthy', 'suspect'):
+        # A missed pair already took longer than the sampling period.
+        return max(0, 0.5 - elapsed)
+    return max(0.1, 1 - elapsed)
 
 
 class Watch:
@@ -164,6 +177,7 @@ class Watch:
         self.journal = Journal(args.config)
         self.pool = ThreadPoolExecutor(max_workers=2)
         self.evidence = {}
+        self.first_miss = None
 
     def status(self, config):
         info = self.args.socket.lstat()
@@ -218,9 +232,12 @@ class Watch:
             require(read_private(self.args.config) == raw)
             self.journal.prepare(raw, candidate)
 
+        recheck_start = time.monotonic()
         try:
             replace(self.args.config, candidate, raw, check)
+            restart_start = time.monotonic()
             active = self.restart()
+            verify_start = time.monotonic()
             require(active['started_ns'] != before['started_ns'])
             require(all(self.probes(active)))
             verified = self.status(json.loads(candidate))
@@ -236,7 +253,10 @@ class Watch:
             return 'rolled_back'
         self.journal.save(None)
         self.evidence = dict(old_port=before['listen_port'], port=active['listen_port'],
-                             tx=verified['peers'][0]['tx_packets'], rx=verified['peers'][0]['rx_packets'])
+                             tx=verified['peers'][0]['tx_packets'], rx=verified['peers'][0]['rx_packets'],
+                             recheck_ms=round(1000 * (restart_start - recheck_start)),
+                             restart_ms=round(1000 * (verify_start - restart_start)),
+                             verify_ms=round(1000 * (time.monotonic() - verify_start)))
         return 'recovered'
 
     def tick(self):
@@ -250,6 +270,7 @@ class Watch:
                     for t in self.args.target))
         require(ipaddress.IPv4Address(cfg['peers'][0]['endpoint'].split(':')[0]) not in net)
         s = self.status(cfg)
+        probe_start = time.monotonic()
         results = self.probes(s)
         after = self.status(cfg)
         require(after['started_ns'] == s['started_ns'] and after['tun'] == s['tun'])
@@ -258,13 +279,16 @@ class Watch:
         peer = after['peers'][0]
         self.evidence = dict(port=peer['local_port'], replies=sum(results), witness=witness,
                              tx=peer['tx_packets'], rx=peer['rx_packets'], misses=self.guard.misses)
+        if self.guard.misses == 1:
+            self.first_miss = probe_start
         if state != 'switch':
             return state
         if not self.args.apply:
             return 'would_switch'
         if time.time() < self.journal.until:
             return 'cooldown'
-        event('attempt', port=after['listen_port'])
+        event('attempt', port=after['listen_port'],
+              detection_ms=round(1000 * (time.monotonic() - self.first_miss)))
         self.guard = Guard()
         return self.recover(raw, after)
 
@@ -315,7 +339,7 @@ def main():
         if state != last:
             event(state, **watcher.evidence)
             last = state
-        time.sleep(max(0.1, 1 - (time.monotonic() - start)))
+        time.sleep(poll_delay(state, time.monotonic() - start))
 
 
 if __name__ == '__main__':

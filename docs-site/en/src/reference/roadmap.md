@@ -55,7 +55,7 @@ It cannot prove that packets from this spoke reach the hub.
 ## v0.13.0 — recover a failed spoke source port
 
 **Included in v0.13.0, opt-in.** Linux lab validation covers one-way loss.
-Physical WAN and macOS spoke trials remain open.
+The v0.13.1 watcher also passed one live macOS port-switch trial.
 The [watcher and runbook](https://github.com/jamiesun/subnetra/blob/main/docs/spoke-recovery.md)
 target a spoke which can still receive traffic while outbound UDP from one
 configured port disappears upstream. The watcher runs outside the daemon, even
@@ -77,6 +77,14 @@ when the management console is unavailable.
    switches and failures separately. Before production rollout repeat on
    independent hosts and a macOS spoke with route restoration, including
    sustained reverse traffic, intermittent loss and both ports unavailable.
+
+## v0.13.1 — faster macOS failure detection
+
+The separate watcher samples healthy macOS paths every 500 ms and avoids
+an extra second of waiting per lost ping. One Mac Studio trial with the
+v0.13.0 daemon measured 4.419 s from fault injection to a verified Hub
+round trip. The previous script took 9.249 s. Repeat across independent
+sites before treating five seconds as a general bound.
 
 ### Subsequent milestones
 

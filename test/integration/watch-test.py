@@ -6,11 +6,51 @@ from pathlib import Path
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 spec = importlib.util.spec_from_file_location('watch', Path(__file__).resolve().parents[2]/'deploy/subnetra-watch.py')
 watch = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(watch)
+
+
+class ProbeTiming(unittest.TestCase):
+    @patch.object(watch.sys, 'platform', 'darwin')
+    @patch.object(watch.sp, 'run')
+    def test_darwin_single_packet_keeps_reply_window(self, run):
+        run.return_value.returncode = 2
+        self.assertFalse(watch.ping('utun5', '192.0.2.1'))
+        argv = run.call_args.args[0]
+        self.assertEqual(watch.sp.PIPE, run.call_args.kwargs['stdout'])
+        self.assertEqual('utun5', argv[argv.index('-b') + 1])
+        self.assertEqual('1', argv[argv.index('-c') + 1])
+        self.assertEqual('700', argv[argv.index('-W') + 1])
+        self.assertLessEqual(float(argv[argv.index('-i') + 1]), 0.05)
+        run.return_value.returncode = 0
+        self.assertTrue(watch.ping('utun5', '192.0.2.1'))
+        run.return_value.returncode = 1
+        with self.assertRaises(ValueError):
+            watch.ping('utun5', '192.0.2.1')
+        run.side_effect = watch.sp.TimeoutExpired('ping', 2)
+        with self.assertRaises(watch.sp.TimeoutExpired):
+            watch.ping('utun5', '192.0.2.1')
+
+    @patch.object(watch.sys, 'platform', 'darwin')
+    def test_darwin_no_extra_wait_after_failed_probe_pair(self):
+        self.assertAlmostEqual(0.4, watch.poll_delay('healthy', 0.1))
+        self.assertEqual(0, watch.poll_delay('suspect', 0.78))
+        self.assertGreater(watch.poll_delay('unavailable', 0.01), 0.5)
+        self.assertGreater(watch.poll_delay('cooldown', 0.8), 0)
+
+    @patch.object(watch.sys, 'platform', 'linux')
+    @patch.object(watch.sp, 'run')
+    def test_linux_probe_and_schedule_unchanged(self, run):
+        run.return_value.returncode = 1
+        self.assertFalse(watch.ping('snr0', '192.0.2.1'))
+        self.assertEqual(['ping', '-n', '-c', '1', '-I', 'snr0', '-W', '0.7', '192.0.2.1'],
+                         run.call_args.args[0])
+        self.assertAlmostEqual(0.9, watch.poll_delay('healthy', 0.1))
+        self.assertAlmostEqual(0.2, watch.poll_delay('suspect', 0.8))
+        self.assertAlmostEqual(0.1, watch.poll_delay('suspect', 1.1))
 
 
 class Decision(unittest.TestCase):
@@ -80,10 +120,44 @@ class Journal(unittest.TestCase):
         obj.restart = Mock()
         obj.witness = Mock(return_value=True)
         obj.probes = Mock(return_value=(False, False))
-        self.live = dict(started_ns=123, tun='snr0', peers=[dict(tx_packets=10)])
+        self.live = dict(started_ns=123, listen_port=10001, tun='snr0', peers=[dict(tx_packets=10)])
         later = dict(self.live, peers=[dict(tx_packets=12)])
         obj.status = Mock(side_effect=[self.live, later])
         return obj
+
+    def test_detection_clock_excludes_an_interrupted_streak(self):
+        obj = self.watcher()
+        obj.args.apply = True
+        obj.args.target = ['10.1.0.1', '10.1.0.3']
+        self.path.write_text(json.dumps(dict(role='spoke', listen_ports=[10001, 10002],
+                                             peers=[dict(endpoint='192.0.2.1:3000')],
+                                             virtual_subnet='10.1.0.0/24', local_tun_ip='10.1.0.2/24')))
+        obj.status.side_effect = [dict(self.live, peers=[dict(tx_packets=i, rx_packets=1,
+                                                               local_port=10001)]) for i in range(12)]
+        miss = (False, False)
+        obj.probes.side_effect = [(True, True), miss, (True, False), miss, miss, miss]
+        obj.recover = Mock(return_value='recovered')
+        times = [0, 0.1, 0.5, 1.3, 1.3, 2.1, 2.5, 3.3, 3.3, 4.1, 4.1, 4.9, 4.9]
+        with patch.object(watch.time, 'monotonic', side_effect=times), patch.object(watch, 'event') as log:
+            self.assertEqual([obj.tick() for _ in range(6)],
+                             ['healthy', 'suspect', 'partial', 'suspect', 'suspect', 'recovered'])
+            log.assert_called_once_with('attempt', port=10001, detection_ms=2400)
+        obj.recover.assert_called_once()
+
+    def test_verified_switch_reports_disjoint_timings(self):
+        obj = self.watcher()
+        active = dict(started_ns=125, listen_port=10002, peers=[dict(tx_packets=0, rx_packets=0)])
+        verified = dict(started_ns=125, listen_port=10002,
+                        peers=[dict(tx_packets=2, rx_packets=2, last_rx_port=10002)])
+        obj.restart.return_value = active
+        obj.status.side_effect = [self.live, dict(self.live, peers=[dict(tx_packets=12)]), verified]
+        obj.probes.side_effect = [(False, False), (True, True)]
+        with patch.object(watch.time, 'monotonic', side_effect=[1, 1.8, 2.0, 2.15]):
+            self.assertEqual('recovered', obj.recover(self.before, self.live))
+        self.assertEqual([800, 200, 150],
+                         [obj.evidence[k] for k in ('recheck_ms', 'restart_ms', 'verify_ms')])
+        self.assertIsNone(obj.journal.pending)
+        self.assertEqual(self.after, self.path.read_bytes())
 
     def test_invalid_candidate(self):
         obj = self.watcher()
