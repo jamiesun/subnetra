@@ -166,7 +166,67 @@ def ping(tun, address, fast=False, integer_ping=False):
     return result.returncode == 0
 
 
-def poll_delay(state, elapsed, fast=False):
+def mac_status(path):
+    """Avoid spawning the CLI twice per 100 ms sample. Never reuse a reply address."""
+    with tempfile.TemporaryDirectory(dir='/tmp') as private, \
+            socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as client:
+        reply = private + '/r'
+        client.bind(reply)
+        os.chmod(reply, 0o600)
+        client.settimeout(0.5)
+        client.connect(str(path))
+        request = b'status --json'
+        require(client.send(request) == len(request))
+        data, sender = client.recvfrom(65537)
+        require(sender == str(path) and len(data) <= 65536)
+        return data
+
+
+def icmp_checksum(packet):
+    # Fixed, even-length ICMP echo messages in network byte order.
+    total = sum(int.from_bytes(packet[i:i+2], 'big') for i in range(0, len(packet), 2))
+    while total >> 16:
+        total = (total & 0xffff) + (total >> 16)
+    return 0xffff - total
+
+
+def mac_echo(tun, address, window):
+    """One interface-bound Darwin ICMP datagram. Only a missed reply is loss."""
+    peer = socket.inet_aton(address)
+    # Darwin delivers other callers' ICMP replies too. Match the complete
+    # identifier, sequence and random payload, even across overlapping probes.
+    token = os.urandom(20)
+    request = b'\x08\x00\x00\x00' + token
+    request = request[:2] + icmp_checksum(request).to_bytes(2, 'big') + token
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP) as sock:
+        sock.setsockopt(socket.IPPROTO_IP, 25, socket.if_nametoindex(tun))  # Darwin IP_BOUND_IF
+        sock.connect((address, 0))
+        sock.settimeout(window)
+        require(sock.send(request) == len(request))
+        deadline = time.monotonic() + window
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            sock.settimeout(remaining)
+            try:
+                packet = sock.recv(256)
+            except socket.timeout:
+                return False
+            if (len(packet) < 20 or packet[0] >> 4 != 4 or packet[9] != socket.IPPROTO_ICMP
+                    or packet[12:16] != peer):
+                continue
+            offset = (packet[0] & 15) * 4
+            if offset < 20 or len(packet) != offset + len(request):
+                continue
+            reply = packet[offset:]
+            if reply[:2] == b'\x00\x00' and reply[4:] == token and icmp_checksum(reply) == 0:
+                return True
+
+
+def poll_delay(state, elapsed, fast=False, mac=False):
+    if mac and state in ('healthy', 'suspect', 'partial'):
+        return max(0, 0.1 - elapsed)
     if fast and state in ('healthy', 'suspect'):
         return max(0, 0.25 - elapsed)
     if sys.platform == 'darwin' and state in ('healthy', 'suspect'):
@@ -180,7 +240,8 @@ class Watch:
         self.args = args
         self.guard = Guard()
         self.journal = Journal(args.config)
-        self.pool = ThreadPoolExecutor(max_workers=2)
+        self.mac = getattr(args, 'mac_low_latency', False)
+        self.pool = ThreadPoolExecutor(max_workers=3 if self.mac else 2)
         self.evidence = {}
         self.first_miss = None
 
@@ -191,8 +252,11 @@ class Watch:
     def status(self, config, reconcile=False):
         info = self.args.socket.lstat()
         require(stat.S_ISSOCK(info.st_mode) and info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o600)
-        raw = command([self.args.bin_dir/'subnetra', 'status', '--json'],
-                      env=dict(os.environ, SUBNETRA_SOCK=str(self.args.socket)))
+        if self.mac:
+            raw = mac_status(self.args.socket)
+        else:
+            raw = command([self.args.bin_dir/'subnetra', 'status', '--json'],
+                          env=dict(os.environ, SUBNETRA_SOCK=str(self.args.socket)))
         s = json.loads(raw)
         require(s['schema_version'] == 1 and s['local_id'] == config['local_id']
                 and s['started_ns'] > 0 and (reconcile or s['listen_port'] == config['listen_ports'][0])
@@ -210,9 +274,13 @@ class Watch:
     def validate(self, file):
         command([self.args.bin_dir/'subnetrad', '--check', '--config', file])
 
-    def probes(self, status):
-        jobs = [self.pool.submit(ping, status['tun'], target, self.args.fast_probes,
-                                 self.args.linux_integer_ping) for target in self.args.target]
+    def probes(self, status, window=0.11):
+        if self.mac:
+            jobs = [self.pool.submit(mac_echo, status['tun'], target, window)
+                    for target in self.args.target]
+        else:
+            jobs = [self.pool.submit(ping, status['tun'], target, self.args.fast_probes,
+                                     self.args.linux_integer_ping) for target in self.args.target]
         return tuple(job.result() for job in jobs)
 
     def witness(self, config):
@@ -259,7 +327,12 @@ class Watch:
             self.validate(path)
             live = self.status(cfg)
             require(live['started_ns'] == before['started_ns'] and live['tun'] == before['tun'])
-            require(self.witness(cfg) and not any(self.probes(live)))
+            if self.mac:
+                witness = self.pool.submit(self.witness, cfg)
+                replies = self.probes(live, window=0.16)
+                require(witness.result() and not any(replies))
+            else:
+                require(self.witness(cfg) and not any(self.probes(live)))
             final = self.status(cfg)
             require(final['started_ns'] == live['started_ns'] and final['tun'] == live['tun']
                     and final['peers'][0]['tx_packets'] > live['peers'][0]['tx_packets'])
@@ -279,7 +352,7 @@ class Watch:
                 active = self.restart()
                 require(active['started_ns'] != before['started_ns'])
             verify_start = time.monotonic()
-            require(all(self.probes(active)))
+            require(all(self.probes(active, window=0.25)))
             verified = self.status(json.loads(candidate))
             require(verified['started_ns'] == active['started_ns'] and
                     verified['peers'][0].get('last_rx_port') == active['listen_port'] and
@@ -312,10 +385,15 @@ class Watch:
         require(ipaddress.IPv4Address(cfg['peers'][0]['endpoint'].split(':')[0]) not in net)
         s = self.status(cfg)
         probe_start = time.monotonic()
+        # Avoid TCP traffic while healthy. After the first confirmed miss,
+        # overlap each fresh witness with its pair instead of adding an RTT.
+        pending = self.pool.submit(self.witness, cfg) if self.mac and self.guard.misses else None
         results = self.probes(s)
         after = self.status(cfg)
         require(after['started_ns'] == s['started_ns'] and after['tun'] == s['tun'])
-        witness = None if any(results) else self.witness(cfg)
+        witness = None
+        if not any(results):
+            witness = pending.result() if pending else self.witness(cfg)
         state = self.guard.step(after, digest(raw), results, witness, time.monotonic())
         peer = after['peers'][0]
         self.evidence = dict(port=peer['local_port'], replies=sum(results), witness=witness,
@@ -347,6 +425,8 @@ def main():
     timing = parser.add_mutually_exclusive_group()
     timing.add_argument('--linux-integer-ping', action='store_true', help='Use -W 1 on older Linux ping')
     timing.add_argument('--fast-probes', action='store_true', help='250 ms probes for low-latency paths')
+    timing.add_argument('--mac-low-latency', action='store_true',
+                        help='macOS only, 100 ms sampling for low-latency paths with live switching')
     parser.add_argument('--apply', action='store_true', help='Enable validated recovery and rollback')
     args = parser.parse_args()
     require(os.geteuid() == 0 and 0 < args.witness_port <= 65535 and len(set(args.target)) == 2)
@@ -359,6 +439,7 @@ def main():
     for exe in (args.bin_dir/'subnetra', args.bin_dir/'subnetrad'):
         binary = exe.lstat()
         require(stat.S_ISREG(binary.st_mode) and binary.st_uid == 0 and not binary.st_mode & 0o022)
+    require(not args.mac_low_latency or (sys.platform == 'darwin' and args.hot_switch))
     require(not args.fast_probes or args.hot_switch)
     require(not args.linux_integer_ping or sys.platform == 'linux')
     if args.apply and not args.hot_switch:
@@ -387,7 +468,7 @@ def main():
         if state != last:
             event(state, **watcher.evidence)
             last = state
-        time.sleep(poll_delay(state, time.monotonic() - start, args.fast_probes))
+        time.sleep(poll_delay(state, time.monotonic() - start, args.fast_probes, args.mac_low_latency))
 
 
 if __name__ == '__main__':

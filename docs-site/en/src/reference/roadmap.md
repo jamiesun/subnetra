@@ -104,7 +104,7 @@ remains unchanged. No daemon-side health monitor or new network service is neede
   dual-port loss and exact rollback. Target ≤2 s on low-latency paths with
   explicitly selected faster probes. Report the distribution and false positives
   on physical WANs before setting a service objective. The native macOS fixture
-  covers real utun and keepalive switching. A live Mac WAN trial remains open.
+  covers real utun and keepalive switching. See the v0.15.1 field trial below.
 
 ## v0.15.0 — optional Linux eBPF network observations
 
@@ -121,6 +121,19 @@ A packet at a hook cannot establish peer identity or explain an upstream outage.
   interface removal and observer termination during tunnel traffic. Deployment
   checks include kernel support, NIC offloads, existing TC policy and overhead.
   Other platforms retain the native status and watcher paths.
+
+## v0.15.1 — low-latency macOS spoke recovery
+
+The optional `--mac-low-latency` watcher profile requires `--hot-switch`.
+It uses interface-bound ICMP, reads status directly from the private control
+socket and overlaps later probe rounds with fresh TCP witness checks. The
+three-miss rule, final recheck, validation, rollback and cooldown still apply.
+
+One live macOS trial on a v0.15.0 daemon with the updated watcher measured
+712 ms from one-way loss to a verified round trip on the new endpoint.
+The same TCP connection completed another exchange by 966 ms. The process,
+utun and routes stayed in place. The previous profile measured 2.097 s
+and 2.648 s in one trial. These samples do not establish a worst-case bound.
 
 ## Subsequent milestones
 

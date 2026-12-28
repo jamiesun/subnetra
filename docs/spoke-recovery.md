@@ -1,7 +1,7 @@
 # Recovery after one-way UDP loss
 
-Extract `subnetra-v0.15.0-spoke-recovery.tar.gz` and run the installation
-commands from the extracted directory. To upgrade from v0.13.x, replace
+Extract `subnetra-v0.15.1-spoke-recovery.tar.gz` and run the installation
+commands from the extracted directory. To upgrade from v0.13.x or v0.15.0, replace
 the separately installed watcher and restart its supervisor after checking
 for pending recovery. Keep the existing journal and cooldown. Updating the
 daemon alone leaves the old probe timing in place.
@@ -95,7 +95,7 @@ No config contents are logged.
 
 ## Live port switching
 
-Use the v0.15.0 daemon, CLI and watcher. Inspect `subnetra status --json`:
+Use a matching daemon and CLI from v0.15.0 or later and the v0.15.1 watcher. Inspect `subnetra status --json`:
 a pinned single-peer spoke with two approved ports must advertise the second
 port as `standby_port`. Install and validate as above. Observe first by adding
 `--hot-switch` to the observation command. Then add `--apply` deliberately.
@@ -118,6 +118,31 @@ jitter and transient loss. Check that the Linux ping utility accepts fractional
 seconds. Older versions can interpret 0.25 as zero. Use `--linux-integer-ping`
 instead to select a one-second timeout without editing the script. The default probe
 windows and the legacy restart mode remain unchanged.
+
+**macOS low-latency mode (v0.15.1).** Use the updated watcher with
+`--hot-switch --mac-low-latency` in place of `--fast-probes`. This option is
+not included in the v0.15.0 watcher archive. The v0.15.0 daemon and CLI
+support it without an upgrade. Observe first without `--apply`. Measure both
+targets under load and use this profile only if both normally reply well
+within 110 ms. A brief period of high latency affecting both targets can
+look like a failed path and consume the cooldown.
+
+For this profile the watcher queries `status --json` directly on the owner-only
+control socket. Each query uses a fresh private reply address and checks the
+sender. Validation and live switching still use the installed binaries.
+
+The watcher sends two interface-bound ICMP datagrams per round using
+Darwin datagram sockets. It checks the source, echo reply, checksum and
+per-request random data. A socket error other than a missed reply cancels the sample.
+Healthy and
+partial paths are sampled about every 100 ms (up to 20 requests per second
+in total). The first double miss triggers a TCP witness check. Subsequent
+misses and the final recheck run a fresh witness in parallel with the
+probes. Three consecutive double misses still require TX progress and
+successful witnesses. A 160 ms final probe window allows a late recovery
+to cancel the change. After a switch both targets must reply within 250 ms.
+Measure overlay recovery and application response separately. TCP
+retransmission timers can delay an established stream after the path returns.
 
 The watcher journals the swap and atomically publishes the validated file.
 It requests the [guarded live change](CONTROL-PROTOCOL.md#36-port-switch-started_ns-from-to--live-pinned-tx)
