@@ -188,6 +188,17 @@ Download the separate `subnetra-v<VERSION>-spoke-recovery.tar.gz` from
 [Releases](https://github.com/jamiesun/subnetra/releases). It includes the
 watcher, an example systemd service and the runbook. Start in observe-only mode.
 
+### Live switching and Linux observation in v0.15.0
+
+- **Live port switching** keeps the daemon, sockets, TUN and routes in place.
+  Use the [watcher runbook](docs/spoke-recovery.md#live-port-switching)
+  with a matching v0.15.0 daemon and CLI. The v0.13.1 package requires a restart hook.
+- **Linux eBPF observation** is optional. Download the separate Linux amd64
+  or arm64 `-ebpf` archive from Releases, or build with
+  `zig build tool:subnetra-ebpf` and follow the [TCX guide](docs/ebpf.md)
+  to compare UDP ingress, egress and socket drops. No eBPF support is
+  required to operate or recover the tunnel.
+
 ## 📚 Documentation & resources
 
 - 📘 [**Deployment guide**](docs/deployment.md) — hub + two-spoke production walkthrough: secrets, host networking, upgrades, HA/failover, key rotation, monitoring.

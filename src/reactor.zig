@@ -140,7 +140,7 @@ pub const Reactor = struct {
     /// Local UDP sockets, one per configured listen port (multi-port listening).
     /// The node accepts datagrams on ALL of them. By default a reply leaves
     /// by the socket that peer was last heard on (`Peer.rx_fd_index`) so the
-    /// source port matches its NAT pinhole. A pinned spoke always uses index 0.
+    /// source port matches its NAT pinhole. Pinned TX starts at index 0 and can be switched by the owner.
     /// `init` seeds a single socket
     /// (`udp_fds[0]`); `main` registers the rest with `addListenFd`. Only the
     /// first `udp_fd_count` entries are valid.

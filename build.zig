@@ -157,6 +157,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "forward-bench", .src = "tools/forward-bench.zig", .needs_core = true },
         .{ .name = "udp-blast", .src = "tools/udp-blast.zig", .needs_core = true },
         .{ .name = "mtu-probe", .src = "tools/mtu-probe.zig", .needs_core = true },
+        .{ .name = "subnetra-ebpf", .src = "tools/subnetra-ebpf.zig", .needs_core = false },
     };
     for (tool_specs) |spec| {
         const core_import = [_]std.Build.Module.Import{.{ .name = "subnetra", .module = core }};

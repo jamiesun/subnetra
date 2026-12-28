@@ -1,13 +1,13 @@
 # Recovery after one-way UDP loss
 
-Extract `subnetra-v0.13.1-spoke-recovery.tar.gz` and run the installation
-commands from the extracted directory. To upgrade from v0.13.0, replace
+Extract `subnetra-v0.15.0-spoke-recovery.tar.gz` and run the installation
+commands from the extracted directory. To upgrade from v0.13.x, replace
 the separately installed watcher and restart its supervisor after checking
 for pending recovery. Keep the existing journal and cooldown. Updating the
 daemon alone leaves the old probe timing in place.
 The optional [watcher](../deploy/subnetra-watch.py) runs on a single spoke.
 It needs no management server. No background probes, path manager or new
-handshake run in the Zig daemon. Wire v1 and the four existing control
+handshake run in the Zig daemon. Wire v1 and existing control
 operations stay compatible. Large hubs can request extended status explicitly.
 
 ## When to use it
@@ -50,8 +50,8 @@ or synchronized configuration. A controller must coordinate ownership first.
    ```
 
    With pinning enabled, both sockets receive. All outbound data and
-   keepalives use the first port even if traffic continues to arrive on the
-   second. Authenticated remote address learning continues normally. Without
+   keepalives start on the first port. Only an explicit live switch can
+   change the pinned selection during a daemon lifetime. Authenticated remote address learning continues normally. Without
    pinning the original last-receive-socket behavior applies. Upgrade the
    daemon before using this option. Older legacy parsers can ignore new
    fields and older routed parsers reject them.
@@ -89,11 +89,50 @@ No config contents are logged.
 | `underlay_unknown`, `no_egress` | Witness failed or no successful local sends. Check the host and underlay first. |
 | `suspect`, `would_switch` | Both probes failed with TX progress and a successful witness. Observation stops short of applying changes. |
 | `attempt`, `cancelled` | Validate the candidate and recheck the live instance. A last-second recovery or failed precondition cancels activation. |
-| `recovered` | A new process answered, both targets replied, counters advanced and the new port was observed in both directions. |
+| `recovered` | The selected process answered, both targets replied, counters advanced and the new port was observed in both directions. |
 | `rolled_back`, `interrupted_rollback` | Original configuration restored and supervisor status checked. Wait for `healthy` before declaring connectivity restored. |
 | `cooldown`, `blocked` | No repeat switch during cooldown. A blocked invocation exits and needs inspection. |
 
-## Enable recovery deliberately
+## Live port switching
+
+Use the v0.15.0 daemon, CLI and watcher. Inspect `subnetra status --json`:
+a pinned single-peer spoke with two approved ports must advertise the second
+port as `standby_port`. Install and validate as above. Observe first by adding
+`--hot-switch` to the observation command. Then add `--apply` deliberately.
+
+```sh
+sudo /usr/bin/python3 -I /usr/local/libexec/subnetra-watch.py \
+  --config /etc/subnetra/config.json --socket /run/subnetra/subnetra.sock \
+  --target 10.70.0.3 10.70.0.4 --witness-port 443 --hot-switch --apply
+```
+
+On macOS choose the site's control socket and Python installation. Remove
+`--restart-hook` when selecting this mode. It requires the live daemon and
+will never fall back to a restart. The existing service example remains
+observation-only. Stop other writers and check for pending transactions
+before changing modes.
+
+**Low-latency paths only.** Opt into `--fast-probes` with `--hot-switch` for
+a 250 ms sampling period and 250 ms reply window. First observe normal traffic,
+jitter and transient loss. Check that the Linux ping utility accepts fractional
+seconds. Older versions can interpret 0.25 as zero. Use `--linux-integer-ping`
+instead to select a one-second timeout without editing the script. The default probe
+windows and the legacy restart mode remain unchanged.
+
+The watcher journals the swap and atomically publishes the validated file.
+It requests the [guarded live change](CONTROL-PROTOCOL.md#36-port-switch-started_ns-from-to--live-pinned-tx)
+using the observed daemon lifetime and port pair. Data and keepalives move
+together. Recovery requires the same process and TUN name, both target replies,
+counter progress and reception on the selected port. The event includes
+`switch_ms` and reports zero `restart_ms`. Verify end-to-end traffic independently.
+
+On rejection, timeout or failed verification, the watcher restores the original
+bytes and reads the live selection before switching back if needed. After an
+interruption start the same watcher in the same mode. A mode mismatch, unrelated
+edit or failed reconciliation requires operator attention. Never clear the journal
+to force another attempt. The 30-minute cooldown still applies.
+
+## Enable recovery with a restart hook
 
 Supply `--apply --restart-hook /usr/local/libexec/restart-subnetra-spoke`
 only after checking the observation events and rehearsing recovery locally.
@@ -121,7 +160,7 @@ macOS route restoration.
 
 ## Failure and recovery semantics
 
-The watcher runs two interface-bound pings concurrently with a 700 ms
+By default the watcher runs two interface-bound pings concurrently with a 700 ms
 reply window. The v0.13.0 release archive samples about once per second.
 On macOS the v0.13.1 watcher samples healthy paths every 500 ms. It sets
 `ping -c 1 -i 0.02` to avoid the extra one-second send interval Darwin
@@ -143,7 +182,7 @@ fault injection until a new endpoint answers a round trip at the Hub.
 
 Only the two numeric tokens in `listen_ports` trade places. Candidate files
 are private, validated with `--check`, synced and renamed in the same
-directory. A failed restart or failed verification triggers byte-exact
+directory. In restart mode, a failed restart or verification triggers byte-exact
 restoration and another supervised restart. A persistent 30-minute cooldown
 and a fresh healthy baseline prevent a restart loop. No automatic failback
 occurs. All other configuration writers must respect the exclusive
@@ -184,6 +223,39 @@ send, one failed target, a missing TCP witness, concurrent watchers, both
 ports lost, exact rollback and restored connectivity. The PMTU check runs
 on a separate UDP port. The native client test can run unprivileged on macOS
 against a private fixture.
+
+### Development acceptance for live switching
+
+The Linux fixture exercises an existing TCP echo connection through one-way
+loss and checks that the daemon start time, PID, link index and route stay
+unchanged on success and rollback. For optional kernel observations see
+[the TCX guide](ebpf.md).
+
+On a disposable macOS test host, build native binaries into a trusted prefix.
+Run `sudo /usr/bin/python3 -I test/integration/mac-hot-switch.py /trusted/prefix`
+from a trusted checkout. This temporary spoke uses synthetic keys, a private
+control socket and a loopback receiver. It observes keepalives before switching,
+on the alternate socket and after switching back. It assigns no routes or IPs.
+It does not simulate WAN failure.
+
+### Live-switch development results, 2026-12-28
+
+Three Linux ARM64 trials on a single kernel used four network namespaces,
+the optional TCX observer and the fast-probe profile. The fixture varied the
+delay before fault injection by 75 ms per run. It measured from immediately
+before adding the loss rule until the original TCP socket echoed data, the
+watcher verified recovery and both directions passed additional pings.
+
+| Trial | Elapsed | Original TCP stream after observer exit | Both paths lost |
+|---|---:|---|---|
+| 1 | 1.343 s | Passed | Rolled back in place |
+| 2 | 1.288 s | Passed | Rolled back in place |
+| 3 | 1.234 s | Passed | Rolled back in place |
+
+The separate macOS ARM64 loopback trial confirmed keepalives on the first,
+second and first port again under the same process and utun. Neither fixture
+establishes a WAN bound. The historical restart trials below used different
+probe windows and completion criteria.
 
 ### macOS one-way loss trial, 2026-12-28
 

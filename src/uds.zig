@@ -120,6 +120,34 @@ pub const ParseError = error{
     InvalidValue,
 };
 
+fn decimal(comptime T: type, token: []const u8) ParseError!T {
+    for (token) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidValue;
+    const value = std.fmt.parseInt(T, token, 10) catch return error.InvalidValue;
+    if (value == 0) return error.InvalidValue;
+    return value;
+}
+
+fn standby(meta: DaemonMeta, reg: *const peer.PeerRegistry) ?u16 {
+    if (!reg.pin_spoke_tx or !reg.role.spokeRole() or reg.len != 1 or meta.ports.len != 2 or
+        meta.ports[reg.pinned_index] != meta.listen_port) return null;
+    return meta.ports[reg.pinned_index ^ 1];
+}
+
+const PortSwitch = struct {
+    started_ns: u64,
+    from: u16,
+    to: u16,
+
+    // Called between drains. Both sockets stay bound and RX learning continues.
+    fn apply(self: PortSwitch, meta: *DaemonMeta, reg: *peer.PeerRegistry) bool {
+        if (meta.started_ns != self.started_ns or meta.listen_port != self.from or
+            standby(meta.*, reg) != self.to) return false;
+        reg.pinned_index ^= 1;
+        meta.listen_port = self.to;
+        return true;
+    }
+};
+
 /// Control command.
 pub const Command = union(enum) {
     policy_add: policy.PolicyEntry,
@@ -129,6 +157,7 @@ pub const Command = union(enum) {
     /// `subnetra status --json` — machine-readable status (issue #105).
     status_json,
     status_traffic,
+    port_switch: PortSwitch,
 };
 
 fn nextValue(it: *std.mem.TokenIterator(u8, .scalar)) ParseError![]const u8 {
@@ -141,6 +170,14 @@ pub fn parseCommand(line: []const u8) ParseError!Command {
     var it = std.mem.tokenizeScalar(u8, line, ' ');
     const verb = it.next() orelse return ParseError.UnknownCommand;
 
+    if (std.mem.eql(u8, verb, "port")) {
+        if (!std.mem.eql(u8, try nextValue(&it), "switch")) return error.UnknownCommand;
+        const started = try decimal(u64, try nextValue(&it));
+        const from = try decimal(u16, try nextValue(&it));
+        const to = try decimal(u16, try nextValue(&it));
+        if (from == to or it.next() != null) return error.InvalidValue;
+        return .{ .port_switch = .{ .started_ns = started, .from = from, .to = to } };
+    }
     if (std.mem.eql(u8, verb, "save")) return .save;
     if (std.mem.eql(u8, verb, "status")) {
         // `status` is human text; `status --json` is the machine-readable form
@@ -533,9 +570,11 @@ fn renderStatus(
     details: enum { legacy, traffic, full },
 ) std.Io.Writer.Error![]const u8 {
     var writer = std.Io.Writer.fixed(out);
-    try writer.print("{{\"schema_version\":{d},\"version\":\"{s}\",\"mode\":\"{s}\",\"local_id\":{d},\"listen_port\":{d},\"tun\":\"{s}\",\"started_ns\":{d},\"pin_spoke_tx\":{},\"peers\":[", .{
+    try writer.print("{{\"schema_version\":{d},\"version\":\"{s}\",\"mode\":\"{s}\",\"local_id\":{d},\"listen_port\":{d},\"tun\":\"{s}\",\"started_ns\":{d},\"pin_spoke_tx\":{}", .{
         STATUS_SCHEMA_VERSION, meta.version, meta.mode, meta.local_id, meta.listen_port, meta.tun_name, meta.started_ns, registry.pin_spoke_tx,
     });
+    if (standby(meta, registry)) |port| try writer.print(",\"standby_port\":{d}", .{port});
+    try writer.writeAll(",\"peers\":[");
 
     var i: usize = 0;
     while (i < registry.len) : (i += 1) {
@@ -649,7 +688,7 @@ pub const Control = struct {
     /// null — so a `Control` built without status wiring (e.g. in unit tests)
     /// stays safe.
     status_meta: ?DaemonMeta = null,
-    status_registry: ?*const peer.PeerRegistry = null,
+    status_registry: ?*peer.PeerRegistry = null,
     status_counters: ?*const stats.Counters = null,
 
     /// Bind the control socket and install `initial` as the starting policy
@@ -695,7 +734,7 @@ pub const Control = struct {
     pub fn bindStatus(
         self: *Control,
         meta: DaemonMeta,
-        registry: *const peer.PeerRegistry,
+        registry: *peer.PeerRegistry,
         counters: *const stats.Counters,
     ) void {
         self.status_meta = meta;
@@ -805,6 +844,12 @@ pub const Control = struct {
         const cmd = parseCommand(line) catch return;
         const addressable = slen > ADDR_HDR;
         switch (cmd) {
+            .port_switch => |change| {
+                if (!addressable) return;
+                const ok = self.status_meta != null and self.status_registry != null and
+                    change.apply(&self.status_meta.?, self.status_registry.?);
+                self.reply(src, slen, if (ok) "switched\n" else "rejected\n");
+            },
             .policy_add => |e| self.applyAdd(e) catch return,
             .policy_show => {
                 const dump = self.dumpRules();
@@ -1401,4 +1446,33 @@ test "fuzz: UDS parseCommand tolerates arbitrary lines (#182)" {
             "policy add --src 10.0.0.0/8 --dst 192.168.1.0/24 --action forward --target 2",
         },
     });
+}
+
+test "port switch is scoped to a pinned two-port spoke and current process" {
+    var reg = peer.PeerRegistry.init(2);
+    reg.len = 1;
+    reg.role = .spoke;
+    var meta = DaemonMeta{ .ports = &.{ 1234, 5678 }, .listen_port = 1234, .started_ns = 99 };
+    const change = (try parseCommand("port switch 99 1234 5678")).port_switch;
+    for ([_][]const u8{ "port switch 99 1234", "port switch 99 1234 5678 extra", "port switch 0 1234 5678", "port switch 99 1234 65536", "port switch 99 1234 1234", "port switch 99 0 5678", "port switch 99 +1234 5678" }) |line| {
+        if (parseCommand(line)) |_| return error.ExpectedInvalidCommand else |_| {}
+    }
+    try std.testing.expect(!change.apply(&meta, &reg));
+    reg.pin_spoke_tx = true;
+    reg.role = .hub;
+    try std.testing.expect(!change.apply(&meta, &reg));
+    reg.role = .routed_spoke;
+    meta.started_ns = 100;
+    try std.testing.expect(!change.apply(&meta, &reg));
+    meta.started_ns = 99;
+    meta.ports = &.{ 1234, 5678, 9012 };
+    try std.testing.expect(!change.apply(&meta, &reg));
+    meta.ports = &.{ 1234, 5678 };
+    try std.testing.expect(!(try parseCommand("port switch 99 1234 9012")).port_switch.apply(&meta, &reg));
+    try std.testing.expect(change.apply(&meta, &reg));
+    try std.testing.expect(!change.apply(&meta, &reg));
+    try std.testing.expectEqual(5678, meta.listen_port);
+    try std.testing.expectEqual(1, reg.txIndex(&reg.peers[0]));
+    try std.testing.expect((try parseCommand("port switch 99 5678 1234")).port_switch.apply(&meta, &reg));
+    try std.testing.expectEqual(0, reg.txIndex(&reg.peers[0]));
 }

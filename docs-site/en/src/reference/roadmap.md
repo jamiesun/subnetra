@@ -65,7 +65,7 @@ when the management console is unavailable.
    overlay targets, three consecutive failed rounds, local send progress and a
    reachable TCP service at the configured hub address. Cancel on partial success,
    config drift, daemon change, missing evidence or late recovery.
-2. An explicitly pinned spoke always transmits on the first listed port.
+2. In v0.13.x a pinned spoke always transmits on the first listed port.
    The supervisor can swap two approved ports without letting arrivals on the
    old socket revert TX. Normal spokes retain learned return paths.
 3. Stage, validate, journal and atomically replace the configuration. Restart
@@ -86,16 +86,56 @@ v0.13.0 daemon measured 4.419 s from fault injection to a verified Hub
 round trip. The previous script took 9.249 s. Repeat across independent
 sites before treating five seconds as a general bound.
 
-### Subsequent milestones
+## v0.14.0 — recover without restarting the spoke
 
-These are proposed milestones. No release or performance claim follows from a target.
+**Included in v0.15.0.** The external
+[watcher](https://github.com/jamiesun/subnetra/blob/main/docs/spoke-recovery.md)
+makes the decision. For one pinned spoke with two bound sockets, the owner can
+change the TX selection for both data and keepalives through a guarded
+[local command](https://github.com/jamiesun/subnetra/blob/main/docs/CONTROL-PROTOCOL.md).
+Keep the TUN, routes, keys, epoch, replay windows and counters alive. Wire v1
+remains unchanged. No daemon-side health monitor or new network service is needed.
+
+- Require a healthy baseline, three missed rounds, TX progress, an independent
+  witness and a final recheck. Verify both directions after switching. On failure,
+  reconcile runtime selection and configuration under the existing journal and
+  cooldown. Never silently fall back to a restart.
+- Exercise a live TCP stream, continuous reverse traffic, stale requests,
+  dual-port loss and exact rollback. Target ≤2 s on low-latency paths with
+  explicitly selected faster probes. Report the distribution and false positives
+  on physical WANs before setting a service objective. The native macOS fixture
+  covers real utun and keepalive switching. A live Mac WAN trial remains open.
+
+## v0.15.0 — optional Linux eBPF network observations
+
+**Included in v0.15.0.** Install the standalone
+[TCX observer](https://github.com/jamiesun/subnetra/blob/main/docs/ebpf.md)
+separately. It counts IPv4 UDP ingress and egress per local port with an optional
+remote tuple filter. Compare its monotonic activity timestamps with kernel UDP
+socket drops and authenticated peer counters. Report missing evidence explicitly.
+A packet at a hook cannot establish peer identity or explain an upstream outage.
+
+- Use process-owned links, bounded maps and pass-through programs. No keys,
+  payload export, persistent kernel objects, routing changes or daemon dependency.
+- Validate actual Linux ingress and egress, a queue overflow, denied privileges,
+  interface removal and observer termination during tunnel traffic. Deployment
+  checks include kernel support, NIC offloads, existing TC policy and overhead.
+  Other platforms retain the native status and watcher paths.
+
+## Subsequent milestones
+
+These milestones are proposals. Timing and throughput figures are targets.
+The earlier policy, dual-hub, profiling and scaling work remains in the backlog.
 
 | Milestone | Scope and evidence required |
 |---|---|
-| v0.14.0 | Transactional policy and peer updates after a control-protocol RFC. Preserve unaffected links across 100 add/remove cycles, reject invalid revisions and verify rollback. Keep identity and key changes separately reviewed. |
-| v0.15.0 | Externally supervised dual-hub failover. Exercise independent identities, stale-epoch fencing, reverse paths, regional outages and recovery without the console. Target ≤10 s with a working backup. Measure SSH, remote desktop, TCP and UDP interruption. |
-| v0.16.0 | Profile Linux outer UDP batching, multi-flow GRO and ARM64 costs against paired runs. Explore 2 Gbit/s then 5 Gbit/s and 500k then 1M small-packet pps per core. Measure delivered traffic, control p99, RSS and size. |
-| v0.17.0 | Shard independent single-threaded hubs across cores. Validate cross-hub grants, capacity and isolation at 1,000 nodes. Map overlapping site LANs to unique RFC 1918 exports at managed gateways, with no change to source ownership checks. |
+| v0.16.0 | Check backup path readiness without moving the learned endpoint. Correlate independent host evidence and compare ≤1 s recovery against false switches, controller loss and stale observations. Keep probes external and preserve wire v1. |
+| v0.17.0 | Correlate interface, socket, PMTU and authenticated peer evidence in Subgrid. Show freshness, confidence and unknown causes. Validate one-way, local queue and shared Hub outages. Keep decisions local when the console is down. |
+| v0.18.0 | Evaluate XDP and AF_XDP separately against the existing UDP path. Measure CPU, latency, throughput and fallback on unsupported drivers. Preserve authentication, source ownership, policy and silent drops. Evaluate OS-level QoS separately. |
+| v0.19.0 | Transactional policy and peer updates after a control-protocol RFC. Preserve unaffected links across 100 add/remove cycles, reject invalid revisions and verify rollback. Keep identity and key changes separately reviewed. |
+| v0.20.0 | Externally supervised dual-hub failover. Exercise independent identities, stale-epoch fencing, reverse paths, regional outages and recovery without the console. Target ≤10 s with a working backup. Measure SSH, remote desktop, TCP and UDP interruption. |
+| v0.21.0 | Profile Linux outer UDP batching, multi-flow GRO and ARM64 costs against paired runs. Explore 2 Gbit/s then 5 Gbit/s and 500k then 1M small-packet pps per core. Measure delivered traffic, control p99, RSS and size. |
+| v0.22.0 | Shard independent single-threaded hubs across cores. Validate cross-hub grants, capacity and isolation at 1,000 nodes. Map overlapping site LANs to unique RFC 1918 exports at managed gateways, with no change to source ownership checks. |
 | v1.0.0 | Long soaks, physical WAN and gateway trials, recovery drills, rolling compatibility, rollback and reproducible installation evidence. |
 | v2.0.0 | Research low-delay FEC first and selective ARQ second. Compare raw transport at 20/80/150 ms RTT, 1/3/5% loss and 100–300 ms bursts. Measure interaction p95/p99, freezes, goodput and overhead. Approval and updated framing are prerequisites. |
 
@@ -195,6 +235,8 @@ and by the release gate (where a SKIP is a hard failure).
 | Peer traffic and native status client | Medium | Relay counters and active port on real peers, native UDS replies | Timeout, overlong path, unrelated global drops | Socket owner vs unrelated uid | Read-only, private reply path removed on success and timeout | `test/integration/recovery.py`, `test/integration/status-client.py`, `src/uds.zig` |
 | Machine-readable PMTU | Medium | 1,420-byte underlay gives 1,356-byte recommendation | Missing responder exits nonzero | n/a | Read-only | `test/integration/recovery.py`, `tools/mtu-probe.zig` |
 | Supervised spoke recovery and pinned TX | High | One-way loss with continuing inbound traffic switches to the other approved port | One target missing, local send failure, no witness, both ports lost, invalid pin | Owner vs unrelated uid | Restore original bytes, verify daemon and traffic after fault removal, recover interrupted journal, hold on operator changes | `test/integration/recovery.py`, `test/integration/watch-test.py`, `src/config.zig`, `src/reactor.zig` |
+| Live pinned TX switch | High | Existing TCP echo and both overlay targets recover with unchanged process, link and route. Native Mac keepalives move both ways | Stale epoch, wrong port, Hub, missing acknowledgement, both paths down | UDS owner vs unrelated uid | Runtime and file restored without restart, interrupted journal and mode mismatch tested | `test/integration/recovery.py`, `test/integration/mac-hot-switch.py`, `test/integration/watch-test.py`, `src/uds.zig` |
+| Optional Linux TCX observation | High | Real UDP traffic, port migration, remote filter and socket overflow | Missing interface, invalid port, denied access, lost device | Privileged loader vs unrelated uid | Kill and reattach, keep the existing TCP stream and tunnel alive | `test/integration/ebpf.py`, `test/integration/recovery.py` with `SUBNETRA_TEST_EBPF=1` |
 | Observability (status text/JSON, drop taxonomy, Prometheus exporter) | Medium | ✅ counters move for real events; additive LAN sources preserve metrics labels | ✅ absent daemon / timeout, empty status emits down | ✅ socket owner vs other uid | n/a — read-only | `test/integration/run.sh`, `test/integration/sites.py`, `test/integration/exporter.sh`, `src/uds.zig` |
 | Packaging & delivery (static ≤ 512 KB binary, container, OpenWrt / RouterOS / macOS) | Medium | ✅ static + size gates on native and foreign arch; OpenWrt procd smoke under qemu (nightly) | ✅ release gate turns any SKIP into a hard failure | n/a | n/a — build artifacts, no runtime state | `test/integration/run.sh`, `test/openwrt/run.sh`, `.github/workflows/release.yml`; macOS spoke: manual runbook `docs/macos-spoke-acceptance.md`; `❌ gap` — `deploy/routeros/` scripts verified manually only |
 

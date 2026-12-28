@@ -231,6 +231,24 @@ jobs:
           rm -rf "dist/$stage128"
           ls -l dist
 
+      - name: Package standalone Linux TCX observer
+        if: matrix.arch == 'amd64' || matrix.arch == 'arm64'
+        run: |
+          set -euo pipefail
+          zig build tool:subnetra-ebpf -Dtarget="${{ matrix.target }}" -Doptimize=ReleaseSmall
+          bin=zig-out/tools/subnetra-ebpf
+          test -x "$bin"
+          if readelf -d "$bin" | grep -q NEEDED; then
+            echo "Expected a static observer" >&2
+            exit 1
+          fi
+          test "$(stat -c%s "$bin")" -le 524288
+          stage="subnetra-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}-ebpf"
+          mkdir -p "dist/$stage/docs"
+          cp "$bin" LICENSE "dist/$stage/"
+          cp docs/ebpf.md "dist/$stage/docs/"
+          tar -C dist -czf "dist/$stage.tar.gz" "$stage"
+
       - name: Package optional spoke recovery
         if: matrix.arch == 'amd64'
         run: |

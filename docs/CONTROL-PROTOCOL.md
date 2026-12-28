@@ -126,7 +126,29 @@ at any peer count. When more than 32 peers are configured, plain
 overflow older CLI buffers. Use a 65,536-byte receive buffer for large hubs.
 Older clients with smaller buffers may still truncate large routed inventories.
 
-### 3.6 Errors
+### 3.6 `port switch STARTED_NS FROM TO` — live pinned TX
+
+Send one request from a bound owner client. Supply positive decimal integers,
+using the exact 64-bit `started_ns` value from status. Avoid floating-point
+JSON readers. Only a pinned `spoke` or `routed_spoke` with one peer and exactly
+two bound ports advertises `standby_port`. Supply `listen_port` as FROM and
+`standby_port` as TO. These fields exchange values on success.
+
+The reactor compares the daemon start time and current selection between
+drains. It replies `switched` followed by LF on success or `rejected` followed
+by LF for an ineligible daemon or a stale or unapproved selection. The CLI
+returns 1 for rejection or transport failure and 2 for malformed arguments.
+Unaddressable requests cannot switch the port. After a timeout read status
+before taking further action. The start time identifies the daemon, not a
+transaction sequence. Serialize writers and keep the watcher lock.
+
+This operation changes runtime selection only. Data and keepalives use the
+same socket index. Both sockets keep receiving, and a late packet cannot
+undo the switch. No socket is opened or closed. Restarting the daemon resets
+selection to the first configured port. The [external watcher](spoke-recovery.md)
+owns persistence, validation and rollback.
+
+### 3.7 Errors
 
 The grammar is small and strict:
 
@@ -190,7 +212,7 @@ unknown fields. Pin the version your monitor expects and treat an unknown bump a
   "version": "0.9.0",              // daemon build version
   "mode": "raw_direct",            // egress mode (v1: always "raw_direct")
   "local_id": 1,                    // u32 — this node's id
-  "listen_port": 18020,             // u16 — primary UDP listen port
+  "listen_port": 18020,             // u16 — primary port or current pinned TX port
   "tun": "snr0",                   // TUN interface name
   "peers": [
     {
