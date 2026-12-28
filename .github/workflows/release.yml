@@ -231,6 +231,14 @@ jobs:
           rm -rf "dist/$stage128"
           ls -l dist
 
+      - name: Package optional spoke recovery
+        if: matrix.arch == 'amd64'
+        run: |
+          set -euo pipefail
+          stage="subnetra-${GITHUB_REF_NAME}-spoke-recovery"
+          git archive --format=tar.gz --prefix="$stage/" -o "dist/$stage.tar.gz" HEAD \
+            LICENSE deploy/subnetra-watch.py deploy/subnetra-watch.service docs/spoke-recovery.md
+
       - name: Upload artifact
         uses: actions/upload-artifact@v5
         with:

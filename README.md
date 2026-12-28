@@ -175,6 +175,19 @@ taxonomy, and alerting examples.
 | **MikroTik RouterOS** | Scripted container bring-up/teardown in [`deploy/routeros/`](deploy/routeros/) — see [`docs/routeros-container.md`](docs/routeros-container.md). |
 | **systemd / launchd** | Ready-to-edit units and hub/spoke configs in [`deploy/`](deploy/). |
 
+## Supervised spoke recovery
+
+A spoke can receive traffic even when its outbound UDP path has stopped working.
+Inspect per-peer RX/TX and the selected local port with `subnetra status --json`
+on Linux or macOS. On hubs with more than 32 peers, add `--traffic` for peer
+counters. The optional [external watcher](docs/spoke-recovery.md)
+tests two overlay destinations and an independent underlay service. With explicit
+opt-in it can switch a pinned spoke between two configured source ports, verify
+forwarding and roll back a failed restart. The default daemon remains single-path.
+Download the separate `subnetra-v<VERSION>-spoke-recovery.tar.gz` from
+[Releases](https://github.com/jamiesun/subnetra/releases). It includes the
+watcher, an example systemd service and the runbook. Start in observe-only mode.
+
 ## 📚 Documentation & resources
 
 - 📘 [**Deployment guide**](docs/deployment.md) — hub + two-spoke production walkthrough: secrets, host networking, upgrades, HA/failover, key rotation, monitoring.

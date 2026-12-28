@@ -94,6 +94,25 @@ subnetra status --json | jq .
   keep a single label set per peer. Watch `drop_udp_spoof` for invalid sources
   and `drop_udp_drop_rule` for group denials, ownership conflicts or policy drops.
 
+### Checking both directions
+
+Sample `subnetra status --json` twice. On hubs with more than 32 peers, use
+`subnetra status --json --traffic` to include per-peer counters. The shorter
+reply keeps older CLI readers compatible. Reset baselines when `started_ns` changes.
+Per-peer `rx_packets` and `rx_bytes` count accepted tunnel datagrams. `tx_packets`
+and `tx_bytes` count successful local sends including keepalives. Neither
+direction alone proves an application round trip. Check `local_port` for the
+selected TX socket and `counters.drop_rule` for policy denials by source peer.
+Treat missing fields on older daemons as unknown. Keep hub-wide errors separate.
+See the [control schema](https://github.com/jamiesun/subnetra/blob/main/docs/CONTROL-PROTOCOL.md)
+for optional detail fields and the [recovery runbook](https://github.com/jamiesun/subnetra/blob/main/docs/spoke-recovery.md)
+for decisions after failed round trips.
+
+Run the independent `mtu-probe --probe 192.0.2.1:15433 --json` against your own
+matching responder on a separate port. Check exit status, `usable` and
+`ceiling_reached` before using `local_tun_mtu`. A missing response cannot
+establish a path MTU. The probe does not modify routing or tunnel configuration.
+
 ## Prometheus textfile exporter
 
 There is deliberately **no HTTP server in the daemon** (extra attack surface,

@@ -252,7 +252,12 @@ def exercise():
     ring()
     start(1, hub)
     ring()
-    assert len(json.loads(control('status', '--json', binary=v10))['peers']) == 128
+    legacy = json.loads(control('status', '--json', binary=v10))['peers']
+    assert len(legacy) == 128 and all('rx_packets' not in p for p in legacy)
+    peers = json.loads(control('status', '--json', '--traffic'))['peers']
+    assert [p['id'] for p in peers] == [p['id'] for p in legacy]
+    assert all(p['rx_packets'] and p['tx_packets'] for p in peers)
+    print('128-peer legacy status and extended per-peer traffic OK')
     simultaneous_restart()
     work.chmod(0o711)
     try:

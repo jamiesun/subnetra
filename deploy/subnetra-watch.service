@@ -1,0 +1,26 @@
+[Unit]
+Description=Subnetra external spoke observer
+After=network-online.target subnetrad.service
+Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=root
+UMask=0077
+# Replace both targets and the hub's existing TCP service port before use.
+# Keep the watcher independent of the service it may need to restart.
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/subnetra-watch.py --config /etc/subnetra/config.json --socket /run/subnetra/subnetra.sock --target 10.70.0.3 10.70.0.4 --witness-port 443
+Restart=on-failure
+RestartSec=10
+PrivateTmp=true
+ProtectHome=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/etc/subnetra
+RestrictAddressFamilies=AF_INET AF_UNIX AF_NETLINK
+CapabilityBoundingSet=CAP_NET_RAW
+
+[Install]
+WantedBy=multi-user.target

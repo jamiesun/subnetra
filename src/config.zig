@@ -157,6 +157,7 @@ pub const SanityError = error{
     InvalidListenPort,
     /// The same listen port appears twice — the second bind to it always fails.
     DuplicateListenPort,
+    InvalidSpokePortPin,
 };
 
 /// CIDR string parse errors (canonical home; re-exported by `policy.zig`).
@@ -324,12 +325,14 @@ pub const Config = struct {
     local_tun_mtu: u16 = DEFAULT_TUN_MTU,
     /// Local UDP listen ports (multi-port listening). The node binds one UDP
     /// socket per port and is reachable on ALL of them; inbound datagrams are
-    /// accepted from any, and replies/relays to a peer go back out the socket the
+    /// accepted from any. By default replies go back out the socket the
     /// peer was last heard on (NAT-correct return path). Only the first
     /// `listen_port_count` entries are valid. Defaults to `DEFAULT_LISTEN_PORTS`
     /// (NOT 51820). Listed EXPLICITLY in config — never a computed range.
     listen_ports: [MAX_LISTEN_PORTS]u16 = default_listen_ports_padded,
     listen_port_count: usize = DEFAULT_LISTEN_PORTS.len,
+    /// Explicit static egress choice for an externally supervised multi-port spoke.
+    pin_spoke_tx: bool = false,
     /// Virtual subnet (default 10.0.0.0/24).
     virtual_subnet: Cidr = .{ .network = 0x0A00_0000, .prefix = 24 },
     /// Optional local TUN interface address (host address + prefix), used only
@@ -431,6 +434,7 @@ pub const Config = struct {
         }
         // A runnable node must listen on at least one UDP port, each non-zero and
         // distinct (binding the same port twice always fails the second bind).
+        if (self.pin_spoke_tx and (!self.role.spokeRole() or self.listen_port_count < 2)) return SanityError.InvalidSpokePortPin;
         if (self.listen_port_count == 0) return SanityError.NoListenPort;
         if (self.listen_port_count > MAX_LISTEN_PORTS) return SanityError.TooManyListenPorts;
         {
@@ -555,6 +559,7 @@ pub const Config = struct {
         /// singular `listen_port`, then to `DEFAULT_LISTEN_PORTS`. Never a range —
         /// list ports individually so the set is auditable.
         listen_ports: ?[]const u16 = null,
+        pin_spoke_tx: bool = false,
         /// Single-port back-compat / convenience. Omitted (`null`) and no
         /// `listen_ports` means `DEFAULT_LISTEN_PORTS`. Ignored when
         /// `listen_ports` is present.
@@ -628,6 +633,7 @@ pub const Config = struct {
 
         cfg.* = Config{
             .negotiation_version = w.negotiation_version,
+            .pin_spoke_tx = w.pin_spoke_tx,
             .local_tun_mtu = w.local_tun_mtu,
             .virtual_subnet = parseCidr(w.virtual_subnet) catch return error.InvalidCidr,
             .local_tun_ip = if (w.local_tun_ip.len == 0)
@@ -1223,4 +1229,17 @@ test "fuzz: Config.parseInto tolerates arbitrary input (#182)" {
             "{\"role\":\"spoke\",\"local_id\":2,\"listen_ports\":[18020]}",
         },
     });
+}
+
+test "pin_spoke_tx is opt-in and requires a multi-port spoke" {
+    const a = std.testing.allocator;
+    const cfg = try Config.fromJson(a, "{\"role\":\"spoke\",\"local_id\":2,\"local_tun_ip\":\"10.0.0.2/24\",\"listen_ports\":[10101,10102],\"pin_spoke_tx\":true,\"peers\":[{\"id\":1,\"endpoint\":\"192.0.2.1:10101\",\"psk\":\"" ++ "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" ++ "\"}]}");
+    try cfg.validate(&.{});
+    try std.testing.expect(cfg.pin_spoke_tx);
+    var bad = cfg;
+    bad.role = .hub;
+    try std.testing.expectError(error.InvalidSpokePortPin, bad.validate(&.{}));
+    bad = cfg;
+    bad.listen_port_count = 1;
+    try std.testing.expectError(error.InvalidSpokePortPin, bad.validate(&.{}));
 }
