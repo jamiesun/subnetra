@@ -376,6 +376,13 @@ a climbing `auth_or_invalid` drop counter.
 
 **Wire-compatibility matrix**
 
+These rows describe Wire v1. Keep the original configuration when upgrading
+compatible binaries. A future dual-version release must preserve Direct in
+either upgrade order. Switching a single link to Wire v2 would require
+separate validation, coordinated activation and a tested return to Direct.
+See the [draft migration requirements](v2-reliability-rfc.md#7-upgrade-activation-and-rollback).
+No current release provides this switch.
+
 | Boundary | Wire compatible? | Notes |
 |---|---|---|
 | `v0.9.0` ↔ management-overlay build | Yes, v1 | Keep existing keys and matching `obfuscate`. Upgrade with original configs first. An old hub cannot load a receive-first config: restore explicit endpoint seeds with its binary when rolling back. |
@@ -732,11 +739,10 @@ link across multiple endpoints, hash by the **inner five-tuple** so a single TCP
 connection always rides one path; never stripe one connection's packets across
 paths — reordering wrecks TCP congestion control.
 
-**6. Reliability (KCP/FEC) is a v2, static-config option — not a default.** FEC
-redundancy can paper over mild loss, but on an already-congested or QoS'd link it
-adds traffic and can make things worse. It is selected by static per-link config
-only (iron law #8 / Section "v1 vs v2" in `AGENT.md`), never negotiated, never on
-by default.
+**6. Direct remains the default.** Only Wire v1 Direct ships. The proposed
+FEC and selective ARQ modes require explicit configuration on both ends of
+a future Wire v2 link. Extra repair traffic can worsen congestion. Check
+the path and measure application behavior before considering recovery.
 
 **Diagnosing which knob to turn (read the counters first):**
 

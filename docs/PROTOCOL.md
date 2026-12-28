@@ -434,9 +434,22 @@ byte underlay path the largest safe inner MTU is `1500 - 64 = 1436`; operators
   simply drops), and never changes how a `flags == 0` data datagram is emitted or
   decided. Header bytes [2..4] carry the `key_id` selector (§3.1) — in v1 this is
   the sender's mesh id; it is **not** a free negotiation field.
-- Two egress modes are reserved for v2 and are **not** part of the v1 wire
-  contract: `kcp_arq` (in-house ARQ, MTU 1428) and `fec_xor` (forward error
-  correction). A v1 implementation does not implement them.
+- Direct (`raw_direct`) is the long-term default. A software release number
+  does not select a wire version. Every implementation claiming Wire v1
+  support, including a future dual-version binary, MUST preserve the v1
+  sending and receiving rules above. The existing v1 vector sets remain
+  independent of any future v2 vectors.
+- The tunnel codec MUST NOT prepend recovery metadata to a v1 IP packet
+  or repurpose a v1 keepalive for repair or acknowledgment. This places no
+  restriction on the application's payload. No value of the configuration
+  field `negotiation_version` changes these rules. The v2 reservations in the
+  source tree assign no v1 flags, frame types or path MTUs.
+- **Future coexistence (informative).** The [Wire v2 draft](v2-reliability-rfc.md)
+  requires both ends of one link to agree by configuration. Different links
+  may use different versions through a dual-version Hub that validates each
+  ingress and encodes each permitted IP packet for its destination link.
+  A mismatched link has no automatic fallback. This specification defines
+  only Wire v1.
 - **Any change that alters the bytes a conformant endpoint emits or its
   specified accept/drop decisions is a breaking change** and **MUST** bump
   `wire_version`. Mechanically, a sender-byte change moves the `vectors` golden

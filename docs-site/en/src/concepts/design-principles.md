@@ -76,8 +76,8 @@ Every datagram is self-describing and independently decodable — the per-packet
 **epoch is the entire session-establishment mechanism**. Subnetra performs **no
 connection-establishment round-trip, no challenge/response, and no in-band session
 negotiation** — not in v1, and not in v2. Any future transport mode is chosen by
-**static per-link config** (the reserved `negotiation_version` / `flags` fields),
-never negotiated on the wire.
+**static per-link configuration** at both ends. The configuration field
+`negotiation_version` cannot establish support on the other end.
 
 Two consequences are accepted **by design, not deferred**:
 
@@ -94,14 +94,13 @@ Two consequences are accepted **by design, not deferred**:
 
 ## Scope discipline: v1 vs v2
 
-- **v1 (delivered):** `raw_direct` data plane + PSK encryption + anti-replay + RCU
-  hot-update policy engine.
-- **v2 (roadmap, interface only):** `kcp_arq` and `fec_xor` — in-house reliability
-  modes, **selected by static per-link config, never an on-wire handshake**. v1
-  only reserves the `egress` branch and the header `negotiation_version` / `flags`
-  fields; v2 branches return `error.NotImplemented`.
+- **Wire v1 Direct** remains the long-term default, with independent datagrams,
+  per-link encryption, anti-replay and no recovery buffers.
+- **Wire v2** would add optional per-link recovery alongside Direct. The
+  `fec_xor` and `kcp_arq` branches return `error.NotImplemented`. The v1
+  header remains unchanged.
 
-There is no handshake on the roadmap. See the [Roadmap](../reference/roadmap.md).
+See the [coexistence requirements](../reference/roadmap.md#coexistence-requirements).
 
 ## Why these constraints?
 

@@ -166,6 +166,15 @@ On a datagram from source endpoint `S`, in this **normative order**:
 The order of steps 3–5 (authenticate **before** mutating receive state) and step 8
 (learn the endpoint **only after** 4–7) is security-critical.
 
+## Wire versions and mixed networks
+
+Direct remains the default across software releases. A v1 decoder drops
+other wire versions. The proposed dual-version Hub would terminate each
+link independently, relay permitted IP packets between links, and keep
+recovery frames local to their hop. Both ends of a link must agree on its
+mode. See the [roadmap](roadmap.md#coexistence-requirements) for the proposed
+upgrade and rollback requirements. Wire v2 remains design-only.
+
 ## Anti-replay window
 
 Each receive session keeps a 64-bit sliding window (`highest` + a 64-bit bitmap,
