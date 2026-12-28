@@ -717,6 +717,19 @@ e2e_management() {
 }
 e2e_management
 
+# --- scenario 6: one-way source-port loss and transactional recovery ----------
+recovery_result=skipped
+if [ "$MGMT_RAN" -eq 1 ] && command -v setpriv >/dev/null 2>&1; then
+  zig build tool:mtu-probe >/dev/null || die "could not build mtu-probe"
+  python3 -B test/integration/watch-test.py || die "watcher state tests failed"
+  python3 test/integration/status-client.py "$PWD/zig-out" || die "native status client failed"
+  python3 test/integration/recovery.py "$PWD/zig-out" || die "spoke recovery failed"
+  recovery_result=pass
+  ok "supervised spoke recovery, rollback and PMTU"
+else
+  skip "spoke recovery needs the management harness and setpriv"
+fi
+
 # --- release gate + evidence (issue #26) -----------------------------------
 # In release-gate mode every SKIP already aborts via skip(); this is the final
 # backstop: a release MUST have actually run the live privileged e2e.
@@ -752,6 +765,7 @@ netns_e2e=${e2e_result}
 active_probe=${probe_result}
 memory_soak=${soak_result}
 management_overlay=${mgmt_result}
+spoke_recovery=${recovery_result}
 soak_hub_rss_kb_base=${SOAK_RSS_BASE}
 soak_hub_rss_kb_final=${SOAK_RSS_FINAL}
 soak_relay_pps=${SOAK_PPS}

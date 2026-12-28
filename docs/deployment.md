@@ -894,10 +894,10 @@ A clean run shows the traffic counters climbing and the `drop_*` counters flat. 
 `iperf3` reports loss but every `drop_*` is flat **on both ends**, the loss is in the
 **underlay** (Section 9), not in subnetra.
 
-> **macOS spokes:** `subnetra status` returns `Unsupported` by design (the control
-> client is Linux-only). Use `deploy/mac-spoke-status.sh` for the spoke's own health,
-> and query the **hub** (`ssh <hub> 'sudo subnetra status'`) for the per-peer
-> relay/drop/last_seen counters.
+> **macOS spokes** can query the local daemon with `sudo subnetra status --json`
+> using the updated native client. Older clients returning `Unsupported` can use
+> `deploy/mac-spoke-status.sh`. See [spoke recovery](spoke-recovery.md) for
+> opt-in port failover and the required post-restart network setup.
 
 ### Read the result against the MTU
 

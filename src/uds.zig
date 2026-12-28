@@ -71,7 +71,7 @@ const MAX_RULE_LINE = 112;
 /// Size of the reply/snapshot buffer. Large enough to serialize a full policy
 /// table (`MAX_POLICY_ENTRIES` rules) without ever truncating, so `policy show`
 /// and `save` are always complete and the `save` ack count is always accurate.
-pub const MAX_REPLY = MAX_POLICY_ENTRIES * MAX_RULE_LINE;
+pub const MAX_REPLY = @max(MAX_POLICY_ENTRIES * MAX_RULE_LINE, if (config.MAX_PEERS > 48) 65536 else 32768);
 
 /// Stable schema version for `subnetra status --json` (issue #105). Bump on any
 /// breaking change to the JSON shape (a removed/renamed key or a changed type) so
@@ -128,6 +128,7 @@ pub const Command = union(enum) {
     status,
     /// `subnetra status --json` — machine-readable status (issue #105).
     status_json,
+    status_traffic,
 };
 
 fn nextValue(it: *std.mem.TokenIterator(u8, .scalar)) ParseError![]const u8 {
@@ -146,8 +147,10 @@ pub fn parseCommand(line: []const u8) ParseError!Command {
         // (issue #105). Reject any other trailing token rather than silently
         // ignoring a typo'd flag.
         if (it.next()) |opt| {
-            if (std.mem.eql(u8, opt, "--json")) return .status_json;
-            return ParseError.UnknownCommand;
+            if (!std.mem.eql(u8, opt, "--json")) return ParseError.UnknownCommand;
+            const detail = it.next() orelse return .status_json;
+            if (!std.mem.eql(u8, detail, "--traffic") or it.next() != null) return ParseError.UnknownCommand;
+            return .status_traffic;
         }
         return .status;
     }
@@ -201,8 +204,8 @@ pub fn parseCommand(line: []const u8) ParseError!Command {
 /// Fill a filesystem `sockaddr_un` from `path`, returning the address and the
 /// exact addrlen (`offsetof(path) + len + NUL`). Errors if the path cannot fit.
 fn fillUnixAddr(path: []const u8) ControlError!struct { addr: sys.sockaddr.un, alen: sys.socklen_t } {
-    if (path.len + 1 > 108) return error.PathTooLong; // sockaddr_un.path is 108 bytes incl. NUL
     var addr = sys.sockaddr.un{ .path = undefined };
+    if (path.len >= addr.path.len) return error.PathTooLong;
     @memset(&addr.path, 0);
     @memcpy(addr.path[0..path.len], path);
     addr.path[path.len] = 0;
@@ -270,7 +273,7 @@ fn openDgramSocket(path: []const u8) ControlError!sys.fd_t {
 /// Used for `policy add`, which expects no reply. A missing/closed socket maps
 /// to `DaemonUnavailable` so the operator sees a clear "daemon down" signal.
 pub fn send(path: []const u8, line: []const u8) ClientError!void {
-    if (builtin.os.tag != .linux) return error.Unsupported;
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.Unsupported;
     const a = fillUnixAddr(path) catch |e| return switch (e) {
         error.PathTooLong => error.PathTooLong,
         else => error.SocketFailed,
@@ -287,16 +290,20 @@ pub fn send(path: []const u8, line: []const u8) ClientError!void {
     };
 }
 
+const Darwin = struct {
+    extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
+};
+
 /// Send one command and wait up to `timeout_ms` for the daemon's reply,
 /// returning the reply bytes written into `out`. Used for `policy show` / `save`.
 ///
-/// The client socket is given a unique source address via Linux abstract
+/// The client uses a private filesystem address on Darwin or Linux abstract
 /// autobind (`bind` with only the family set, addrlen == `ADDR_HDR`), so the
 /// daemon's `recvfrom` captures a routable return address and `sendto`s the
 /// reply back to exactly this socket. A timeout (no datagram) maps to
 /// `NoResponse`.
 pub fn request(path: []const u8, line: []const u8, out: []u8, timeout_ms: i32) ClientError![]u8 {
-    if (builtin.os.tag != .linux) return error.Unsupported;
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.Unsupported;
     const a = fillUnixAddr(path) catch |e| return switch (e) {
         error.PathTooLong => error.PathTooLong,
         else => error.SocketFailed,
@@ -305,12 +312,24 @@ pub fn request(path: []const u8, line: []const u8, out: []u8, timeout_ms: i32) C
     const fd = sys.socket(sys.AF.UNIX, sys.SOCK.DGRAM, 0, true, true) catch return error.SocketFailed;
     defer _ = sys.close(fd);
 
-    // Abstract autobind: a zero-length path with addrlen == family size makes the
-    // kernel assign a unique anonymous address so the daemon can reply to us.
-    var bind_addr = sys.sockaddr.un{ .path = undefined };
-    bind_addr.family = sys.AF.UNIX;
-    const brc = sys.bind(fd, @ptrCast(&bind_addr), ADDR_HDR);
-    if (sys.errno(brc) != .SUCCESS) return error.BindFailed;
+    // Darwin lacks abstract autobind. Use an exclusive private reply directory.
+    var dir = "/tmp/snr.XXXXXX".*;
+    var client: [64]u8 = undefined;
+    if (builtin.os.tag == .macos) {
+        _ = Darwin.mkdtemp(&dir) orelse return error.BindFailed;
+        errdefer _ = std.c.rmdir(&dir);
+        const name = std.fmt.bufPrintSentinel(&client, "{s}/r", .{&dir}, 0) catch return error.BindFailed;
+        const local = fillUnixAddr(name) catch return error.BindFailed;
+        if (sys.errno(sys.bind(fd, @ptrCast(&local.addr), local.alen)) != .SUCCESS) return error.BindFailed;
+    } else {
+        var bind_addr = sys.sockaddr.un{ .path = undefined };
+        bind_addr.family = sys.AF.UNIX;
+        if (sys.errno(sys.bind(fd, @ptrCast(&bind_addr), ADDR_HDR)) != .SUCCESS) return error.BindFailed;
+    }
+    defer if (builtin.os.tag == .macos) {
+        _ = sys.unlink(@ptrCast(&client));
+        _ = std.c.rmdir(&dir);
+    };
 
     const wrc = sys.sendto(fd, line.ptr, line.len, 0, @ptrCast(&a.addr), a.alen);
     switch (sys.errno(wrc)) {
@@ -340,7 +359,7 @@ pub fn request(path: []const u8, line: []const u8, out: []u8, timeout_ms: i32) C
         break;
     }
 
-    const rrc = sys.recvfrom(fd, out.ptr, out.len, sys.MSG.TRUNC, null, null);
+    const rrc = sys.recvfrom(fd, out.ptr, out.len, if (builtin.os.tag == .linux) sys.MSG.TRUNC else 0, null, null);
     if (sys.errno(rrc) != .SUCCESS) return error.NoResponse;
     if (rrc > out.len) return error.ReplyTooLarge;
     return out[0..@intCast(rrc)];
@@ -384,6 +403,8 @@ pub const DaemonMeta = struct {
     version: []const u8 = "?",
     mode: []const u8 = "?",
     listen_port: u16 = 0,
+    ports: []const u16 = &.{},
+    started_ns: u64 = 0,
     tun_name: []const u8 = "?",
     local_id: u32 = 0,
 };
@@ -471,10 +492,8 @@ pub fn formatStatus(
 
 /// Wall-clock nanoseconds (REALTIME) used to derive the JSON status
 /// `last_seen_age_seconds` (issue #105). Mirrors the data plane's `wallNs`:
-/// observability only, never drives protocol logic; 0 on a non-Linux host (unit
-/// tests) or a clock failure.
+/// observability only, never drives protocol logic; 0 on clock failure.
 fn wallNowNs() u64 {
-    if (builtin.os.tag != .linux) return 0;
     var ts: sys.timespec = undefined;
     if (sys.errno(sys.clock_gettime(sys.CLOCK.REALTIME, &ts)) != .SUCCESS) return 0;
     if (ts.sec < 0) return 0;
@@ -497,33 +516,25 @@ pub fn formatStatusJson(
     now_wall_ns: u64,
     freshness_secs: u64,
 ) []const u8 {
-    var len: usize = 0;
-    const W = struct {
-        fn p(buf: []u8, off: *usize, comptime fmt: []const u8, args: anytype) void {
-            const s = std.fmt.bufPrint(buf[off.*..], fmt, args) catch return;
-            off.* += s.len;
-        }
-        /// Append `s` as a JSON string body, escaping `"` and `\`. The peer name
-        /// is validated to printable ASCII at parse, so no control-char escapes
-        /// are needed; this only guards the two structural JSON metacharacters.
-        fn jstr(buf: []u8, off: *usize, s: []const u8) void {
-            for (s) |ch| {
-                if (ch == '"' or ch == '\\') {
-                    if (off.* + 2 > buf.len) return;
-                    buf[off.*] = '\\';
-                    buf[off.* + 1] = ch;
-                    off.* += 2;
-                } else {
-                    if (off.* + 1 > buf.len) return;
-                    buf[off.*] = ch;
-                    off.* += 1;
-                }
-            }
-        }
-    };
+    // Prefer full details. Retry without the optional fields if maximum-width
+    // counters and escaped names would exceed the single-datagram budget.
+    return renderStatus(out, meta, registry, counters, now_wall_ns, freshness_secs, .full) catch
+        renderStatus(out, meta, registry, counters, now_wall_ns, freshness_secs, .traffic) catch
+        "{\"error\":\"status too large\"}";
+}
 
-    W.p(out, &len, "{{\"schema_version\":{d},\"version\":\"{s}\",\"mode\":\"{s}\",\"local_id\":{d},\"listen_port\":{d},\"tun\":\"{s}\",\"peers\":[", .{
-        STATUS_SCHEMA_VERSION, meta.version, meta.mode, meta.local_id, meta.listen_port, meta.tun_name,
+fn renderStatus(
+    out: []u8,
+    meta: DaemonMeta,
+    registry: *const peer.PeerRegistry,
+    counters: *const stats.Counters,
+    now_wall_ns: u64,
+    freshness_secs: u64,
+    details: enum { legacy, traffic, full },
+) std.Io.Writer.Error![]const u8 {
+    var writer = std.Io.Writer.fixed(out);
+    try writer.print("{{\"schema_version\":{d},\"version\":\"{s}\",\"mode\":\"{s}\",\"local_id\":{d},\"listen_port\":{d},\"tun\":\"{s}\",\"started_ns\":{d},\"pin_spoke_tx\":{},\"peers\":[", .{
+        STATUS_SCHEMA_VERSION, meta.version, meta.mode, meta.local_id, meta.listen_port, meta.tun_name, meta.started_ns, registry.pin_spoke_tx,
     });
 
     var i: usize = 0;
@@ -545,43 +556,62 @@ pub fn formatStatusJson(
         const age_secs: u64 = delta_ns / std.time.ns_per_s;
         const online = seen and age_secs <= freshness_secs;
 
-        if (i != 0) W.p(out, &len, ",", .{});
-        W.p(out, &len, "{{\"id\":{d},\"name\":\"", .{pr.id});
+        if (i != 0) try writer.print(",", .{});
+        try writer.print("{{\"id\":{d},\"name\":\"", .{pr.id});
         // Optional human-readable label (observability only); empty string when
         // unset. JSON-escaped so a name can never break the document shape.
-        W.jstr(out, &len, pr.nameSlice());
-        W.p(out, &len, "\",\"endpoint\":\"{s}\",\"endpoint_known\":{s},\"allowed_src\":\"{d}.{d}.{d}.{d}/{d}\",\"last_seen_wall_ns\":{d},\"last_seen_age_seconds\":", .{
+        for (pr.nameSlice()) |ch| {
+            if (ch == '"' or ch == '\\') try writer.writeByte('\\');
+            try writer.writeByte(ch);
+        }
+        try writer.print("\",\"endpoint\":\"{s}\",\"endpoint_known\":{s},\"allowed_src\":\"{d}.{d}.{d}.{d}/{d}\",\"last_seen_wall_ns\":{d},\"last_seen_age_seconds\":", .{
             endpoint,              if (endpoint.len == 0) "false" else "true",
             (src >> 24) & 0xff,    (src >> 16) & 0xff,
             (src >> 8) & 0xff,     src & 0xff,
             pr.allowed_src.prefix, pr.last_seen_wall_ns,
         });
         if (seen) {
-            W.p(out, &len, "{d}", .{age_secs});
+            try writer.print("{d}", .{age_secs});
         } else {
-            W.p(out, &len, "null", .{});
+            try writer.print("null", .{});
         }
-        W.p(out, &len, ",\"online\":{s}", .{if (online) "true" else "false"});
+        try writer.print(",\"online\":{s}", .{if (online) "true" else "false"});
+        if (details != .legacy) {
+            const t = pr.traffic;
+            const index = registry.txIndex(pr);
+            const port = if (index < meta.ports.len) meta.ports[index] else meta.listen_port;
+            if (registry.pin_spoke_tx and seen and pr.rx_fd_index < meta.ports.len) {
+                try writer.print(",\"last_rx_port\":{d}", .{meta.ports[pr.rx_fd_index]});
+            }
+            try writer.print(",\"local_port\":{d},\"rx_packets\":{d},\"tx_packets\":{d},\"rx_bytes\":{d},\"tx_bytes\":{d},\"counters\":{{\"drop_rule\":{d}}}", .{
+                port, t.rx_packets, t.tx_packets, t.rx_bytes, t.tx_bytes, t.drop_rule,
+            });
+            // Preserve the single-datagram ceiling even with maximum-width counters,
+            // escaped names and all LAN exports. These details are optional.
+            if (details == .full) {
+                try writer.print(",\"last_tx_wall_ns\":{d},\"endpoint_changes\":{d}", .{ t.last_tx_wall_ns, t.endpoint_changes });
+            }
+        }
         const extras = registry.lans.sources(i);
         if (extras.len > 0) {
-            W.p(out, &len, ",\"lan_sources\":[", .{});
+            try writer.print(",\"lan_sources\":[", .{});
             for (extras, 0..) |net, j| {
                 var buf: [20]u8 = undefined;
-                W.p(out, &len, "{s}\"{s}\"", .{ if (j == 0) "" else ",", formatCidr(net, &buf) });
+                try writer.print("{s}\"{s}\"", .{ if (j == 0) "" else ",", formatCidr(net, &buf) });
             }
-            W.p(out, &len, "]", .{});
+            try writer.print("]", .{});
         }
-        W.p(out, &len, "}}", .{});
+        try writer.print("}}", .{});
     }
 
-    W.p(out, &len, "],\"counters\":{{", .{});
+    try writer.print("],\"counters\":{{", .{});
     inline for (@typeInfo(stats.Counters).@"struct".field_names, 0..) |name, idx| {
-        if (idx != 0) W.p(out, &len, ",", .{});
-        W.p(out, &len, "\"{s}\":{d}", .{ name, @field(counters.*, name) });
+        if (idx != 0) try writer.print(",", .{});
+        try writer.print("\"{s}\":{d}", .{ name, @field(counters.*, name) });
     }
-    W.p(out, &len, "}}}}", .{});
+    try writer.print("}}}}", .{});
 
-    return out[0..len];
+    return writer.buffered();
 }
 ///
 /// LIFETIME: `Control` must be pinned at a stable address for the daemon's
@@ -800,12 +830,18 @@ pub const Control = struct {
                     "status unavailable\n";
                 self.reply(src, slen, msg);
             },
-            .status_json => {
+            .status_json, .status_traffic => {
                 if (!addressable) return;
-                const msg = if (self.status_meta != null and self.status_registry != null and self.status_counters != null)
-                    formatStatusJson(&self.txbuf, self.status_meta.?, self.status_registry.?, self.status_counters.?, wallNowNs(), STATUS_ONLINE_FRESHNESS_SECS)
-                else
-                    "{\"error\":\"status unavailable\"}\n";
+                const msg = if (self.status_meta != null and self.status_registry != null and self.status_counters != null) blk: {
+                    const registry = self.status_registry.?;
+                    const now = wallNowNs();
+                    // The v0.10 CLI has a 30,464-byte receive buffer. Preserve
+                    // the old peer shape on large hubs unless the reader opts in.
+                    if (cmd == .status_json and registry.len > 32)
+                        break :blk renderStatus(&self.txbuf, self.status_meta.?, registry, self.status_counters.?, now, STATUS_ONLINE_FRESHNESS_SECS, .legacy) catch
+                            "{\"error\":\"status too large\"}";
+                    break :blk formatStatusJson(&self.txbuf, self.status_meta.?, registry, self.status_counters.?, now, STATUS_ONLINE_FRESHNESS_SECS);
+                } else "{\"error\":\"status unavailable\"}\n";
                 self.reply(src, slen, msg);
             },
         }
@@ -853,6 +889,9 @@ test "parseCommand: show / save / status / errors" {
     try std.testing.expect(try parseCommand("save") == .save);
     try std.testing.expect(try parseCommand("status") == .status);
     try std.testing.expect(try parseCommand("status --json") == .status_json);
+    try std.testing.expect(try parseCommand("status --json --traffic") == .status_traffic);
+    try std.testing.expectError(ParseError.UnknownCommand, parseCommand("status --json --traffic extra"));
+    try std.testing.expectError(ParseError.UnknownCommand, parseCommand("status --json --bogus"));
     try std.testing.expectError(ParseError.UnknownCommand, parseCommand("status --bogus"));
     try std.testing.expectError(ParseError.UnknownCommand, parseCommand("bogus"));
     try std.testing.expectError(ParseError.MissingArgument, parseCommand("policy add --src 10.0.0.0/24"));
@@ -962,6 +1001,10 @@ test "formatStatusJson: valid versioned schema, derived age/online, no secrets (
     }
 
     const p0 = p_seen.?;
+    try std.testing.expectEqual(@as(i64, 51820), p0.get("local_port").?.integer);
+    try std.testing.expectEqual(@as(i64, 0), p0.get("rx_packets").?.integer);
+    try std.testing.expectEqual(@as(i64, 0), p0.get("tx_bytes").?.integer);
+    try std.testing.expectEqual(@as(i64, 0), p0.get("counters").?.object.get("drop_rule").?.integer);
     try std.testing.expect(p0.get("endpoint_known").?.bool);
     try std.testing.expectEqualStrings("203.0.113.7:51820", p0.get("endpoint").?.string);
     try std.testing.expectEqualStrings("10.0.0.2/32", p0.get("allowed_src").?.string);
@@ -999,21 +1042,31 @@ test "routed status fits one profile-sized datagram with maximum-width fields" {
     for (0..config.MAX_PEERS) |i| {
         const p = try reg.add(@splat(1), @intCast(65535 - i), null, net, 1);
         p.endpoint = ep;
+        inline for (@typeInfo(peer.Peer.Traffic).@"struct".field_names) |field| {
+            @field(p.traffic, field) = std.math.maxInt(@TypeOf(@field(p.traffic, field)));
+        }
         p.name_len = p.name.len;
         @memset(&p.name, '"');
         p.last_seen_wall_ns = 10_000_000_000_000_000_000;
         reg.lans.ends[i + 1] = @intCast((i + 1) * config.MAX_EXPORTS / config.MAX_PEERS);
     }
-    const meta = DaemonMeta{ .version = "255.255.255", .mode = "raw_direct", .local_id = 65535, .listen_port = 65535, .tun_name = "abcdefghijklmno" };
+    const meta = DaemonMeta{ .started_ns = std.math.maxInt(u64), .version = "255.255.255-dev.1", .mode = "raw_direct", .local_id = 65535, .listen_port = 65535, .tun_name = "abcdefghijklmno" };
     var c = stats.Counters{};
     inline for (@typeInfo(stats.Counters).@"struct".field_names) |name| @field(c, name) = std.math.maxInt(u64);
     var buf: [MAX_REPLY]u8 = undefined;
-    var full: [65536]u8 = undefined;
+    var full: [80000]u8 = undefined;
     const text = formatStatusJson(&buf, meta, &reg, &c, std.math.maxInt(u64), 90);
-    try std.testing.expectEqualStrings(formatStatusJson(&full, meta, &reg, &c, std.math.maxInt(u64), 90), text);
+    const details = std.mem.indexOf(u8, text, "last_tx_wall_ns") != null;
+    try std.testing.expectEqualStrings(try renderStatus(&full, meta, &reg, &c, std.math.maxInt(u64), 90, if (details) .full else .traffic), text);
     const doc = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, text, .{});
     defer doc.deinit();
     try std.testing.expectEqual(config.MAX_PEERS, doc.value.object.get("peers").?.array.items.len);
+    for (reg.peers[0..reg.len]) |*p| {
+        p.traffic = .{};
+        p.name_len = 0;
+    }
+    const typical = formatStatusJson(&buf, meta, &reg, &c, std.math.maxInt(u64), 90);
+    try std.testing.expect(std.mem.indexOf(u8, typical, "last_tx_wall_ns") != null);
 }
 
 /// Send one command datagram to a bound control socket at `path`.

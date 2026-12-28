@@ -7,7 +7,7 @@
 
 const std = @import("std");
 const bt = @import("subnetra");
-const linux = std.os.linux;
+const sys = bt.sys;
 const build_options = @import("build_options");
 
 // See main.zig: pre-ARMv6 atomics shim for the single-threaded build.
@@ -25,10 +25,10 @@ const REQUEST_TIMEOUT_MS: i32 = 2000;
 fn writeStdout(bytes: []const u8) void {
     var off: usize = 0;
     while (off < bytes.len) {
-        const rc = linux.write(1, bytes[off..].ptr, bytes.len - off);
-        if (linux.errno(rc) != .SUCCESS) return;
+        const rc = sys.write(1, bytes[off..].ptr, bytes.len - off);
+        if (sys.errno(rc) != .SUCCESS) return;
         if (rc == 0) return;
-        off += rc;
+        off += @intCast(rc);
     }
 }
 
@@ -51,8 +51,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     \\subnetra — Subnetra control client
                     \\
                     \\Usage:
-                    \\  subnetra status [--json]            Show daemon status (health, peers, counters).
+                    \\  subnetra status [--json [--traffic]] Show daemon status (health, peers, counters).
                     \\                                      --json emits a stable, versioned schema for monitoring.
+                    \\                                      Add --traffic for per-peer counters above 32 peers.
                     \\  subnetra policy show                Print the active policy tree.
                     \\  subnetra policy add --src X --dst Y --action forward --target Z
                     \\  subnetra save                       Snapshot the active policy to disk.
@@ -102,7 +103,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .policy_add => {
             bt.uds.send(path, line) catch |err| failRequest(err, path);
         },
-        .policy_show, .save, .status, .status_json => {
+        .policy_show, .save, .status, .status_json, .status_traffic => {
             var out: [65536]u8 = undefined;
             const reply = bt.uds.request(path, line, &out, REQUEST_TIMEOUT_MS) catch |err| failRequest(err, path);
             writeStdout(reply);

@@ -138,9 +138,10 @@ pub fn ipv4Src(pkt: []const u8) ?u32 {
 pub const Reactor = struct {
     tun_fd: sys.fd_t,
     /// Local UDP sockets, one per configured listen port (multi-port listening).
-    /// The node accepts datagrams on ALL of them; a reply/relay to a peer leaves
+    /// The node accepts datagrams on ALL of them. By default a reply leaves
     /// by the socket that peer was last heard on (`Peer.rx_fd_index`) so the
-    /// source port matches its NAT pinhole. `init` seeds a single socket
+    /// source port matches its NAT pinhole. A pinned spoke always uses index 0.
+    /// `init` seeds a single socket
     /// (`udp_fds[0]`); `main` registers the rest with `addListenFd`. Only the
     /// first `udp_fd_count` entries are valid.
     udp_fds: [config.MAX_LISTEN_PORTS]sys.fd_t = undefined,
@@ -214,6 +215,8 @@ pub const Reactor = struct {
     /// inbound datagram is decoded into `tx`, then re-sealed into one of the
     /// batch's own output buffers before forwarding, so the two never alias.
     udp: os.UdpBatch = .{},
+    // Match each send result to its destination even when flush groups by fd.
+    tx_peers: [os.UdpBatch.N]*peer.Peer = undefined,
 
     /// Initialize a `Reactor` in place at a stable address so startup avoids
     /// copying the ~140 KiB resident packet buffers by value.
@@ -414,9 +417,11 @@ pub const Reactor = struct {
         const endpoint = hub.endpoint orelse return;
         const wire_len = wire_v1.encodeKeepalive(&hub.tx, self.localKeyId(), &self.tx);
         if (self.obfuscate) wire_v1.obfuscateHeaderState(hub.tx.obfs, self.tx[0..wire_len]);
-        // Leave by the socket the hub was last heard on so the keepalive refreshes
-        // the SAME NAT pinhole the data path uses (cold-start uses the primary).
-        if (self.sendTo(self.udp_fds[hub.rx_fd_index], endpoint, self.tx[0..wire_len])) self.cInc("keepalive_tx");
+        // Refresh the same NAT pinhole as data, including pinned spokes.
+        if (self.sendTo(self.udp_fds[self.registry.txIndex(hub)], endpoint, self.tx[0..wire_len])) {
+            hub.traffic.sent(wire_len, wallNs());
+            self.cInc("keepalive_tx");
+        }
     }
 
     inline fn cInc(self: *Reactor, comptime field: []const u8) void {
@@ -596,7 +601,7 @@ pub const Reactor = struct {
         // An authenticated, unreplayed keepalive already passed the empty-body
         // check in the codec. It refreshes the return path without TUN delivery.
         if (dgram[1] & wire_v1.FLAG_KEEPALIVE != 0) {
-            self.learnReturnPath(src_peer, src, fd_index, now_wall_ns);
+            self.learnReturnPath(src_peer, src, fd_index, now_wall_ns, dgram.len);
             self.cInc("keepalive_rx");
             return;
         }
@@ -618,7 +623,7 @@ pub const Reactor = struct {
         // it is genuinely `src_peer`. Learn its current endpoint so replies / hub
         // relays follow a roamed/NATed spoke. Gated on full decode + the spoof
         // check, so a replayed/forged/spoofed packet can never move the endpoint.
-        self.learnReturnPath(src_peer, src, fd_index, now_wall_ns);
+        self.learnReturnPath(src_peer, src, fd_index, now_wall_ns, dgram.len);
 
         const dst = addrs.dst;
         const entry = self.active.load().match(dst) orelse {
@@ -626,6 +631,7 @@ pub const Reactor = struct {
             return; // no route -> drop
         };
         if (entry.action == .drop or (self.registry.role == .routed_hub and entry.target == peer.LOCAL_TARGET)) {
+            src_peer.traffic.drop_rule +|= 1;
             self.cInc("drop_udp_drop_rule");
             return;
         }
@@ -662,6 +668,7 @@ pub const Reactor = struct {
             return; // no-reflect guard
         }
         if (!self.registry.permitsRelay(src_peer, dst_peer, isrc, dst)) {
+            src_peer.traffic.drop_rule +|= 1;
             self.cInc("drop_udp_drop_rule");
             return;
         }
@@ -695,9 +702,9 @@ pub const Reactor = struct {
         // fixed protocol fingerprint; the de-mask key is this link's tx key, which
         // the receiver mirrors as its rx key for us.
         if (self.obfuscate) wire_v1.obfuscateHeaderState(dst_peer.tx.obfs, buf[0..wire_len]);
-        // Egress out the socket this peer was last heard on (NAT-correct return
-        // path); cold-start before any rx defaults to the primary socket (index 0).
-        self.udp.commitOut(wire_len, endpoint, self.udp_fds[dst_peer.rx_fd_index], tag);
+        // Follow the learned return path unless the spoke pins primary TX.
+        self.tx_peers[self.udp.pending()] = dst_peer;
+        self.udp.commitOut(wire_len, endpoint, self.udp_fds[self.registry.txIndex(dst_peer)], tag);
     }
 
     /// Transmit all staged datagrams with one `sendmmsg` (macOS: a `sendto` loop)
@@ -708,9 +715,11 @@ pub const Reactor = struct {
         const n = self.udp.pending();
         if (n == 0) return;
         _ = self.udp.flush();
+        const now = wallNs();
         var i: usize = 0;
         while (i < n) : (i += 1) {
             const ok = self.udp.wasSent(i);
+            if (ok) self.tx_peers[i].traffic.sent(self.udp.lenAt(i), now);
             if (self.udp.tagAt(i) == TAG_RELAY) {
                 if (ok) {
                     self.cInc("relay_packets");
@@ -765,11 +774,14 @@ pub const Reactor = struct {
     /// auth + replay checks and either a source-checked packet or a valid empty
     /// keepalive. Preserve the local port on egress for NAT. Neither field is
     /// written back to config.
-    fn learnReturnPath(self: *Reactor, p: *peer.Peer, src: sys.sockaddr.in, fd_index: usize, now_wall_ns: u64) void {
+    fn learnReturnPath(self: *Reactor, p: *peer.Peer, src: sys.sockaddr.in, fd_index: usize, now_wall_ns: u64, bytes: usize) void {
+        p.traffic.rx_packets +|= 1;
+        p.traffic.rx_bytes +|= bytes;
         p.last_seen_wall_ns = now_wall_ns;
         p.rx_fd_index = fd_index;
         if (p.endpoint) |old| {
             if (old.addr == src.addr and old.port == src.port) return;
+            p.traffic.endpoint_changes +|= 1;
         }
         self.registry.learnEndpoint(p, src);
         self.cInc("udp_endpoint_learned");
@@ -779,18 +791,17 @@ pub const Reactor = struct {
 /// Wall-clock nanoseconds for the observability-only `last_seen_wall_ns` field.
 /// REALTIME (not MONOTONIC) so `subnetra status` shows a human-meaningful instant;
 /// it is subject to NTP/clock jumps and MUST NOT drive any protocol logic. On a
-/// non-Linux host (unit tests only) it returns 0.
+/// supported host this is sampled once per batch.
 fn wallNs() u64 {
-    if (builtin.os.tag != .linux) return 0;
     var ts: sys.timespec = undefined;
-    const clk = std.os.linux.CLOCK.REALTIME_COARSE;
+    const clk = if (builtin.os.tag == .linux) std.os.linux.CLOCK.REALTIME_COARSE else sys.CLOCK.REALTIME;
     if (sys.errno(sys.clock_gettime(clk, &ts)) != .SUCCESS) return 0;
     if (ts.sec < 0) return 0;
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
 /// Monotonic nanoseconds for keepalive scheduling (issue #96). Unlike `wallNs`
-/// (REALTIME, Linux-only, observability) this MUST work on every platform the
+/// (REALTIME, observability) this MUST work on every platform the
 /// reactor runs on, including macOS spokes, because it drives a real timer; it is
 /// also immune to wall-clock steps. Returns 0 only on an impossible clock failure,
 /// which at worst makes one keepalive fire early.
@@ -960,6 +971,13 @@ test "return path changes only for source-checked data or an empty keepalive" {
         try std.testing.expectEqual(@as(u64, 1), counters.udp_endpoint_learned);
         try std.testing.expect(sameEndpoint(p.endpoint, moved));
         try std.testing.expectEqual(@as(usize, 1), p.rx_fd_index);
+        try std.testing.expectEqual(1, registry.txIndex(p));
+        registry.pin_spoke_tx = true;
+        try std.testing.expectEqual(0, registry.txIndex(p));
+        try std.testing.expectEqual(1, p.traffic.rx_packets);
+        try std.testing.expectEqual(ka, p.traffic.rx_bytes);
+        try std.testing.expectEqual(1, p.traffic.endpoint_changes);
+        try std.testing.expect(p.last_seen_wall_ns > 0);
     }
 }
 
@@ -992,6 +1010,9 @@ test "routed ingress learns only from an assigned LAN and rejects a wrong next h
         r.processIngress(wire[0..n], fakeAddr(@intCast(3000 + i)), i);
     }
     try std.testing.expectEqual(1, counters.drop_udp_drop_rule);
+    try std.testing.expectEqual(1, p.traffic.drop_rule);
+    try std.testing.expectEqual(0, reg.findById(3).?.traffic.drop_rule);
+    try std.testing.expectEqual(1, p.traffic.rx_packets);
     try std.testing.expectEqual(1, counters.drop_udp_spoof);
     try std.testing.expectEqual(0, counters.relay_packets);
     try std.testing.expect(sameEndpoint(p.endpoint, fakeAddr(3000)));

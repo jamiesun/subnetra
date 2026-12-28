@@ -31,7 +31,7 @@ pub const Peer = struct {
     slot: usize = 0,
     id: u32,
     /// Index (into the reactor's `udp_fds`) of the local UDP socket this peer was
-    /// last heard on. Egress to this peer goes back out THAT socket so the source
+    /// last heard on. Unpinned TX uses the same socket so the source
     /// port matches the NAT pinhole / cone the peer expects (multi-port listening).
     /// Defaults to 0 (the primary socket) until the first authenticated datagram.
     rx_fd_index: usize = 0,
@@ -42,6 +42,8 @@ pub const Peer = struct {
     /// Wall-clock ns of the last authenticated datagram from this peer (issue
     /// #34). Observability only (`subnetra status`); never drives protocol logic.
     last_seen_wall_ns: u64 = 0,
+    /// Authenticated/source-checked RX and kernel-accepted TX, in wire bytes.
+    traffic: Traffic = .{},
     /// Transmit session: epoch-bound key + monotonic counter (issue #14).
     tx: crypto.TxSession,
     /// Receive session: forward-only epoch + per-session anti-replay window.
@@ -54,6 +56,22 @@ pub const Peer = struct {
     /// matching all stay keyed on the numeric `id` (iron law #5).
     name: [config.MAX_PEER_NAME_LEN]u8 = undefined,
     name_len: usize = 0,
+
+    pub const Traffic = struct {
+        rx_packets: u64 = 0,
+        tx_packets: u64 = 0,
+        rx_bytes: u64 = 0,
+        tx_bytes: u64 = 0,
+        last_tx_wall_ns: u64 = 0,
+        endpoint_changes: u32 = 0,
+        drop_rule: u32 = 0,
+
+        pub fn sent(self: *Traffic, bytes: usize, now: u64) void {
+            self.tx_packets +|= 1;
+            self.tx_bytes +|= bytes;
+            self.last_tx_wall_ns = now;
+        }
+    };
 
     /// The peer's configured name as a slice (empty when unset).
     pub fn nameSlice(self: *const Peer) []const u8 {
@@ -126,6 +144,7 @@ pub const PeerRegistry = struct {
     const INDEX_CAP: usize = std.math.ceilPowerOfTwoAssert(usize, MAX_PEERS * 2);
 
     role: config.Role = .manual,
+    pin_spoke_tx: bool = false,
     lans: config.Lans = .{},
     peers: [MAX_PEERS]Peer = undefined,
     /// Dense SoA mirror of each peer's packed `(addr, port)` endpoint (`0` when
@@ -150,6 +169,12 @@ pub const PeerRegistry = struct {
         if (!self.owns(to, dst)) return false;
         if (src == from.allowed_src.network and dst == to.allowed_src.network) return true;
         return self.lans.groups[from.slot].isSet(to.slot);
+    }
+
+    /// Keep learning authenticated remote endpoints and local RX sockets. Only
+    /// a statically pinned spoke ignores the latter when selecting its TX port.
+    pub fn txIndex(self: *const PeerRegistry, p: *const Peer) usize {
+        return if (self.pin_spoke_tx) 0 else p.rx_fd_index;
     }
 
     pub fn init(local_id: u32) PeerRegistry {
@@ -263,6 +288,7 @@ pub const PeerRegistry = struct {
         if (cfg.peer_count > 0 and cfg.local_id == LOCAL_TARGET) return error.MissingLocalId;
         var reg = PeerRegistry.init(cfg.local_id);
         reg.role = cfg.role;
+        reg.pin_spoke_tx = cfg.pin_spoke_tx;
         reg.lans = cfg.lans;
         var i: usize = 0;
         while (i < cfg.peer_count) : (i += 1) {

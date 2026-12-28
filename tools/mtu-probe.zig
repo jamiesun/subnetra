@@ -83,6 +83,7 @@ const USAGE =
     \\  --ceil N         largest path MTU to test, bytes (default 1500)
     \\  --tries N        probes per size before declaring loss (default 3)
     \\  --timeout-ms N   per-probe ACK wait (default 1000)
+    \\  --json           emit a single machine-readable probe result
     \\  --verbose        print each binary-search step
     \\
     \\Common:
@@ -295,7 +296,8 @@ fn runProber(io: std.Io, args: std.process.Args, dst_str: []const u8) !void {
     if (flagValue(args, "--ceil")) |r| ceil = std.fmt.parseInt(u16, r, 10) catch DEFAULT_CEIL;
     const tries = parseU32(args, "--tries", DEFAULT_TRIES);
     const timeout_ms = parseU32(args, "--timeout-ms", DEFAULT_TIMEOUT_MS);
-    const verbose = hasFlag(args, "--verbose");
+    const json = hasFlag(args, "--json");
+    const verbose = !json and hasFlag(args, "--verbose");
 
     // A probe needs room for our header inside the UDP payload; the smallest
     // sensible path carries HDR_LEN payload bytes.
@@ -326,7 +328,7 @@ fn runProber(io: std.Io, args: std.process.Args, dst_str: []const u8) !void {
     var buf: [MAX_PAYLOAD]u8 = undefined;
     var line: [256]u8 = undefined;
 
-    writeOut(io, std.fmt.bufPrint(&line, "mtu-probe: probing {s}  range={d}..{d} (path MTU)  DF=on tries={d} timeout={d}ms\n", .{
+    if (!json) writeOut(io, std.fmt.bufPrint(&line, "mtu-probe: probing {s}  range={d}..{d} (path MTU)  DF=on tries={d} timeout={d}ms\n", .{
         dst_str, floor, ceil, tries, timeout_ms,
     }) catch "");
 
@@ -334,6 +336,10 @@ fn runProber(io: std.Io, args: std.process.Args, dst_str: []const u8) !void {
     // (responder down, all probes dropped, or the path is below the IPv4 minimum).
     var seq: u32 = 1;
     if (!probeOnce(io, fd, &dst, &buf, nonce, seq, floor, tries, timeout_ms)) {
+        if (json) {
+            writeOut(io, "{\"error\":\"no_response\"}\n");
+            return error.NoResponse;
+        }
         writeOut(io, std.fmt.bufPrint(&line, "mtu-probe: NO RESPONSE at the floor ({d}B). Responder not running/reachable, all\n" ++
             "  probes dropped, or the path MTU is below {d}. Lower --floor or check the link.\n", .{
             floor, floor,
@@ -360,6 +366,13 @@ fn runProber(io: std.Io, args: std.process.Args, dst_str: []const u8) !void {
     }
 
     const rec = recommendedTunMtu(path_mtu);
+    if (json) {
+        const usable = netplan.maxTunMtu(path_mtu) >= config.MTU_MIN;
+        writeOut(io, try std.fmt.bufPrint(&line, "{{\"path_mtu\":{d},\"overhead\":{d},\"local_tun_mtu\":{d},\"usable\":{},\"ceiling_reached\":{}}}\n", .{
+            path_mtu, TUNNEL_OVERHEAD, rec, usable, path_mtu >= ceil,
+        }));
+        return;
+    }
     writeOut(io, std.fmt.bufPrint(&line, "mtu-probe: result\n" ++
         "  underlay path MTU : {d} bytes   (largest UDP payload that round-tripped: {d} + {d} IPv4/UDP)\n" ++
         "  subnetra overhead : {d} bytes\n" ++

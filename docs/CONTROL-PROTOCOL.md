@@ -120,6 +120,12 @@ contract.
 Reply: a single-line JSON object — the **stable, versioned** monitoring contract.
 See §5 for the schema. This is the form to parse from other languages.
 
+Use `status --json --traffic` on v0.13.0 or later to request traffic fields
+at any peer count. When more than 32 peers are configured, plain
+`status --json` retains the previous peer shape so the new counters do not
+overflow older CLI buffers. Use a 65,536-byte receive buffer for large hubs.
+Older clients with smaller buffers may still truncate large routed inventories.
+
 ### 3.6 Errors
 
 The grammar is small and strict:
@@ -163,11 +169,10 @@ Reply mechanics:
   daemon is down, the command was malformed, or the client never bound a return
   address.
 
-> **Platform note (bundled CLI):** the Zig client helpers `uds.send` /
-> `uds.request` are currently **Linux-only** (they use abstract autobind) and
-> return `error.Unsupported` elsewhere. The *protocol* is platform-neutral — a
-> native client on macOS that binds a filesystem return address works against the
-> macOS daemon. Only the shipped helper is gated.
+The bundled macOS client uses a private temporary directory for the reply
+socket and removes both on exit, including timeout. Linux continues to use
+abstract autobind. A Linux abstract reply address must be in the daemon's
+network namespace.
 
 ---
 
@@ -207,7 +212,24 @@ unknown fields. Pin the version your monitor expects and treat an unknown bump a
 }
 ```
 
-Key ordering is fixed by the serializer (the order shown above). Notes:
+Consumers should look up fields by name. Schema v1 permits additive fields.
+
+- `started_ns` identifies the daemon lifetime by its startup wall-clock sample.
+  Reset counter baselines on a new start. `pin_spoke_tx` reports the active static
+  setting. Older daemons may omit these fields.
+- With traffic fields enabled, each peer has `rx_packets`, `tx_packets`, `rx_bytes`, `tx_bytes` (saturating u64).
+  RX includes valid keepalives and source-checked data before routing. TX includes
+  keepalives and data accepted by the local kernel, including relays. Byte counts
+  include the tunnel header and tag and exclude outer IP/UDP.
+- `local_port` is the next TX port. A pinned spoke also reports `last_rx_port`
+  after its first accepted datagram. `last_tx_wall_ns` is zero before the first
+  send. `endpoint_changes` counts changes to an already known remote address or
+  port. The last two fields are omitted together if a full reply exceeds the
+  single-datagram budget. An absent field conveys no measurement.
+- `peers[].counters.drop_rule` counts explicit policy and LAN authorization
+  drops attributed to the authenticated source. This and `endpoint_changes`
+  saturate at u32 max. Global authentication failures cannot identify a peer.
+  Never copy aggregate errors onto every peer.
 
 - `online` / `last_seen_age_seconds` give a per-peer heartbeat. The freshness
   window is ~90 s — long enough to absorb a few missed keepalives without

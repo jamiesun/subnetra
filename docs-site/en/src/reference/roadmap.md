@@ -35,6 +35,62 @@ The Linux `hub128` build profile supports 128 spokes. The default remains 32.
 The 128-site tests use isolated Linux namespaces. Physical gateway and WAN
 canaries remain deployment checks.
 
+## v0.12.0 — diagnose the path before acting
+
+**Included in v0.13.0.** This milestone ships with supervised recovery in a
+single release. Wire v1 and schema v1 stay compatible. An authenticated packet arriving from a hub proves inbound traffic.
+It cannot prove that packets from this spoke reach the hub.
+
+- [Peer telemetry](../operations/observability.md) reports accepted RX, successful
+  local TX, wire bytes, the selected source port, process start time and
+  attributable rule drops. Keep unverified input and aggregate drops at hub scope.
+  Compare deltas only within the same daemon lifetime.
+- Support native macOS control requests and wall-clock freshness. Keep Linux
+  abstract autobind and the private single-datagram control boundary.
+- Expose the standalone DF probe result as JSON. Test small paths and missing
+  responders separately from reachability. Keep PMTU changes operator-controlled.
+- Record the 64-byte and 1,400-byte relay baselines on the same host and build
+  profile. Verify full-width 128-peer JSON and old-reader compatibility.
+
+## v0.13.0 — recover a failed spoke source port
+
+**Included in v0.13.0, opt-in.** Linux lab validation covers one-way loss.
+Physical WAN and macOS spoke trials remain open.
+The [watcher and runbook](https://github.com/jamiesun/subnetra/blob/main/docs/spoke-recovery.md)
+target a spoke which can still receive traffic while outbound UDP from one
+configured port disappears upstream. The watcher runs outside the daemon, even
+when the management console is unavailable.
+
+1. Start in observe-only mode. Require a known healthy path to two independent
+   overlay targets, three consecutive failed rounds, local send progress and a
+   reachable TCP service at the configured hub address. Cancel on partial success,
+   config drift, daemon change, missing evidence or late recovery.
+2. An explicitly pinned spoke always transmits on the first listed port.
+   The supervisor can swap two approved ports without letting arrivals on the
+   old socket revert TX. Normal spokes retain learned return paths.
+3. Stage, validate, journal and atomically replace the configuration. Restart
+   only the selected spoke with its network setup hook. Confirm a new process,
+   both targets, bidirectional traffic and the expected port. Restore the
+   original bytes and restart on failure. Cool down for 30 minutes.
+4. Target recovery within 5 seconds on a low-latency test path. Time from fault
+   injection through verified traffic. Record restart interruption, false
+   switches and failures separately. Before production rollout repeat on
+   independent hosts and a macOS spoke with route restoration, including
+   sustained reverse traffic, intermittent loss and both ports unavailable.
+
+### Subsequent milestones
+
+These are proposed milestones. No release or performance claim follows from a target.
+
+| Milestone | Scope and evidence required |
+|---|---|
+| v0.14.0 | Transactional policy and peer updates after a control-protocol RFC. Preserve unaffected links across 100 add/remove cycles, reject invalid revisions and verify rollback. Keep identity and key changes separately reviewed. |
+| v0.15.0 | Externally supervised dual-hub failover. Exercise independent identities, stale-epoch fencing, reverse paths, regional outages and recovery without the console. Target ≤10 s with a working backup. Measure SSH, remote desktop, TCP and UDP interruption. |
+| v0.16.0 | Profile Linux outer UDP batching, multi-flow GRO and ARM64 costs against paired runs. Explore 2 Gbit/s then 5 Gbit/s and 500k then 1M small-packet pps per core. Measure delivered traffic, control p99, RSS and size. |
+| v0.17.0 | Shard independent single-threaded hubs across cores. Validate cross-hub grants, capacity and isolation at 1,000 nodes. Map overlapping site LANs to unique RFC 1918 exports at managed gateways, with no change to source ownership checks. |
+| v1.0.0 | Long soaks, physical WAN and gateway trials, recovery drills, rolling compatibility, rollback and reproducible installation evidence. |
+| v2.0.0 | Research low-delay FEC first and selective ARQ second. Compare raw transport at 20/80/150 ms RTT, 1/3/5% loss and 100–300 ms bursts. Measure interaction p95/p99, freezes, goodput and overhead. Approval and updated framing are prerequisites. |
+
 ## v2 — reserved interface points only
 
 The PRD reserves two **in-house** egress modes for lossy/long-haul leased lines.
@@ -128,6 +184,9 @@ and by the release gate (where a SKIP is a hard failure).
 | Declarative config & role derivation (hub/spoke, `--check`) | Medium | ✅ role-only 3-node E2E with zero runtime policy commands (#21) | ✅ invalid configs rejected: MTU range, missing/duplicate PSK, subnet overlap, bad role shapes | n/a | n/a — validation is read-only; the daemon refuses to start | `test/integration/run.sh` (role-config), `src/config.zig` |
 | Offline inventory provisioning | High (writes node configs and private keys) | ✅ one inventory provisions an actual hub and two reachable management spokes without modifying default routes | ✅ duplicate site input is rejected; existing files remain byte-identical | ✅ owner renders and reads; a different uid cannot read or overwrite the private output | ✅ owner re-renders after rejection, with unchanged IDs, IPs and keys | [`test/integration/management.sh`](https://github.com/jamiesun/subnetra/blob/main/test/integration/management.sh), `tools/provision.zig` |
 | NAT traversal (receive-first peers, keepalive and endpoint roaming) | High | ✅ hub learns an endpointless branch through real source NAT and relays in both directions | ✅ pending peer receives no traffic; spoofed source and malformed keepalive do not move the return path | n/a | ✅ NAT remap, link recovery and one-sided restart resume traffic; an idle spoke relearns via keepalive | [`test/integration/management.sh`](https://github.com/jamiesun/subnetra/blob/main/test/integration/management.sh), `test/integration/run.sh`, `src/reactor.zig` |
+| Peer traffic and native status client | Medium | Relay counters and active port on real peers, native UDS replies | Timeout, overlong path, unrelated global drops | Socket owner vs unrelated uid | Read-only, private reply path removed on success and timeout | `test/integration/recovery.py`, `test/integration/status-client.py`, `src/uds.zig` |
+| Machine-readable PMTU | Medium | 1,420-byte underlay gives 1,356-byte recommendation | Missing responder exits nonzero | n/a | Read-only | `test/integration/recovery.py`, `tools/mtu-probe.zig` |
+| Supervised spoke recovery and pinned TX | High | One-way loss with continuing inbound traffic switches to the other approved port | One target missing, local send failure, no witness, both ports lost, invalid pin | Owner vs unrelated uid | Restore original bytes, verify daemon and traffic after fault removal, recover interrupted journal, hold on operator changes | `test/integration/recovery.py`, `test/integration/watch-test.py`, `src/config.zig`, `src/reactor.zig` |
 | Observability (status text/JSON, drop taxonomy, Prometheus exporter) | Medium | ✅ counters move for real events; additive LAN sources preserve metrics labels | ✅ absent daemon / timeout, empty status emits down | ✅ socket owner vs other uid | n/a — read-only | `test/integration/run.sh`, `test/integration/sites.py`, `test/integration/exporter.sh`, `src/uds.zig` |
 | Packaging & delivery (static ≤ 512 KB binary, container, OpenWrt / RouterOS / macOS) | Medium | ✅ static + size gates on native and foreign arch; OpenWrt procd smoke under qemu (nightly) | ✅ release gate turns any SKIP into a hard failure | n/a | n/a — build artifacts, no runtime state | `test/integration/run.sh`, `test/openwrt/run.sh`, `.github/workflows/release.yml`; macOS spoke: manual runbook `docs/macos-spoke-acceptance.md`; `❌ gap` — `deploy/routeros/` scripts verified manually only |
 

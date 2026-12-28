@@ -1,16 +1,9 @@
 #!/usr/bin/env bash
 # subnetra macOS spoke — status / health check.
 #
-# WHY THIS EXISTS: on macOS `sudo subnetra status` returns
-#   "control request failed (Unsupported)"
-# BY DESIGN — the Unix-domain-socket control *client* is compiled for Linux only
-# (src/uds.zig: non-Linux returns error.Unsupported). The daemon itself runs fine;
-# you just cannot query it through the CLI on macOS. This script gives the macOS
-# equivalent: it inspects the process, the kernel-assigned utunN interface, the
-# [ready] banner, and live overlay reachability — none of which need the control
-# socket. For per-peer counters (relay/drops/last_seen) query the HUB (Linux):
-#   ssh <hub> 'sudo subnetra status'
-#
+# These checks run without control-socket access and support older installations.
+# With the native macOS control client, also use sudo subnetra status --json for
+# peer counters. Check overlay reachability independently in both cases.
 # Usage:
 #   bash deploy/mac-spoke-status.sh           # no root required
 #   HUB_IP=10.66.0.1 bash deploy/mac-spoke-status.sh

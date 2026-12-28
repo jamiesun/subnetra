@@ -335,8 +335,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     // Multi-port listening: open one non-blocking UDP socket per configured
     // listen port (an explicit set — see `config.listen_ports`). The node accepts
-    // datagrams on all of them and returns each peer's traffic out the socket it
-    // was last heard on (NAT-correct). The `defer` closes every socket actually
+    // datagrams on all of them. By default TX follows the socket the peer
+    // was last heard on. A pinned spoke always sends from the primary. The `defer` closes every socket actually
     // opened, including on a mid-loop bind failure.
     const ports = cfg.listenPorts();
     var udp_fds: [bt.config.MAX_LISTEN_PORTS]sys.fd_t = undefined;
@@ -370,6 +370,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .version = build_options.version,
         .mode = @tagName(bt.reactor.EgressMode.raw_direct),
         .listen_port = cfg.primaryPort(),
+        .ports = ports,
+        .started_ns = boot_epoch,
         .tun_name = tun.ifname(),
         .local_id = cfg.local_id,
     }, &registry, &counters);
@@ -452,12 +454,12 @@ fn dropCapabilities() !void {
     // acceptance runbook), so there is nothing to drop here — fail open.
     if (builtin.os.tag != .linux) return;
 
-    _ = linux.prctl(@intFromEnum(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0);
+    _ = linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0);
 
     const last = capLastCap();
     var cap: usize = 0;
     while (cap <= last) : (cap += 1) {
-        _ = linux.prctl(@intFromEnum(linux.PR.CAPBSET_DROP), cap, 0, 0, 0);
+        _ = linux.prctl(@backingInt(linux.PR.CAPBSET_DROP), cap, 0, 0, 0);
     }
 
     var hdr = linux.cap_user_header_t{ .version = CAP_VERSION_3, .pid = 0 };

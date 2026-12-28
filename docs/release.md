@@ -40,6 +40,7 @@ In that mode every missing prerequisite is a **hard failure** (not a skip):
 | `tcpdump`          | proves on-wire encryption (no plaintext leak)    | distro package `tcpdump` |
 | `ping` (iputils)   | drives end-to-end delivery + RCU hot-update test | distro package `iputils-ping` |
 | `nft` (nftables)   | source NAT in the isolated management-overlay test | distro package `nftables` |
+| `setpriv` | checks recovery permissions with an unrelated uid | distro package `util-linux` |
 | `python3`          | validates provisioning permissions, status and recovery samples | distro package `python3` |
 | `jq` and `git` | exporter test and pinned 0.9.0/0.10.0 builds | distro packages `jq` and `git`; use full history |
 | `zig` 0.17.0       | native + foreign cross-build                     | pinned tarball (see workflows) |
