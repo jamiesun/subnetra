@@ -723,6 +723,11 @@ if [ "$MGMT_RAN" -eq 1 ] && command -v setpriv >/dev/null 2>&1; then
   zig build tool:mtu-probe >/dev/null || die "could not build mtu-probe"
   python3 -B test/integration/watch-test.py || die "watcher state tests failed"
   python3 test/integration/status-client.py "$PWD/zig-out" || die "native status client failed"
+  if [ "${SUBNETRA_TEST_EBPF:-0}" = 1 ]; then
+    zig build tool:subnetra-ebpf || die "could not build TCX observer"
+    python3 test/integration/ebpf.py "$PWD/zig-out" || die "TCX observer failed"
+    ok "Linux TCX ingress, egress, socket drops and detach"
+  fi
   python3 test/integration/recovery.py "$PWD/zig-out" || die "spoke recovery failed"
   recovery_result=pass
   ok "supervised spoke recovery, rollback and PMTU"

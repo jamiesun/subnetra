@@ -54,6 +54,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     \\  subnetra status [--json [--traffic]] Show daemon status (health, peers, counters).
                     \\                                      --json emits a stable, versioned schema for monitoring.
                     \\                                      Add --traffic for per-peer counters above 32 peers.
+                    \\  subnetra port switch STARTED_NS FROM TO   Switch pinned TX on a two-port spoke.
                     \\  subnetra policy show                Print the active policy tree.
                     \\  subnetra policy add --src X --dst Y --action forward --target Z
                     \\  subnetra save                       Snapshot the active policy to disk.
@@ -103,10 +104,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .policy_add => {
             bt.uds.send(path, line) catch |err| failRequest(err, path);
         },
-        .policy_show, .save, .status, .status_json, .status_traffic => {
+        .policy_show, .save, .status, .status_json, .status_traffic, .port_switch => {
             var out: [65536]u8 = undefined;
             const reply = bt.uds.request(path, line, &out, REQUEST_TIMEOUT_MS) catch |err| failRequest(err, path);
             writeStdout(reply);
+            if (cmd == .port_switch and !std.mem.eql(u8, reply, "switched\n")) std.process.exit(1);
         },
     }
 }

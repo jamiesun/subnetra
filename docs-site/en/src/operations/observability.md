@@ -157,3 +157,15 @@ Useful alert expressions: `subnetra_up == 0`, `subnetra_peer_online == 0`,
 6. **`spoof` climbing?** A peer's inner source is outside its `allowed_src`.
 7. **`no_route`?** A missing policy rule — check [Roles](../configuration/roles.md)
    or inject one with `subnetra policy add`.
+
+## Optional Linux TCX observer
+
+For a pinned two-port spoke, `listen_port` is the active TX port and
+`standby_port` is the other bound port. A missing standby field means that
+the watcher cannot assume live switching is supported.
+
+The optional [Linux observer](https://github.com/jamiesun/subnetra/blob/main/docs/ebpf.md)
+emits one JSON line per second for selected outer UDP ports. Compare changes
+over the same interval with the daemon counters. Hook observations precede
+peer authentication. Socket drops are local to a socket and include all sources.
+An unavailable monitor must never trigger a port switch.

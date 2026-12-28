@@ -52,6 +52,22 @@ class ProbeTiming(unittest.TestCase):
         self.assertAlmostEqual(0.2, watch.poll_delay('suspect', 0.8))
         self.assertAlmostEqual(0.1, watch.poll_delay('suspect', 1.1))
 
+    @patch.object(watch.sp, 'run')
+    def test_explicit_probe_profiles(self, run):
+        run.return_value.returncode = 0
+        for system, expected in [('darwin', '250'), ('linux', '0.25')]:
+            with patch.object(watch.sys, 'platform', system):
+                self.assertTrue(watch.ping('test', '192.0.2.1', fast=True))
+                argv = run.call_args.args[0]
+                self.assertEqual(expected, argv[argv.index('-W') + 1])
+                self.assertAlmostEqual(0.15, watch.poll_delay('healthy', 0.1, fast=True))
+                self.assertEqual(0, watch.poll_delay('suspect', 0.3, fast=True))
+                self.assertGreater(watch.poll_delay('unavailable', 0.3, fast=True), 0.6)
+        with patch.object(watch.sys, 'platform', 'linux'):
+            self.assertTrue(watch.ping('test', '192.0.2.1', integer_ping=True))
+            argv = run.call_args.args[0]
+            self.assertEqual('1', argv[argv.index('-W') + 1])
+
 
 class Decision(unittest.TestCase):
     def setUp(self):
@@ -179,6 +195,52 @@ class Journal(unittest.TestCase):
         obj.status.side_effect = [self.live, dict(self.live, started_ns=124)]
         self.assertEqual('cancelled', obj.recover(self.before, self.live))
         obj.restart.assert_not_called()
+
+    @patch.object(watch, 'command')
+    def test_hot_mode_checks_daemon_capability_and_port_pair(self, command):
+        sock = Mock()
+        sock.lstat.return_value = SimpleNamespace(st_mode=watch.stat.S_IFSOCK | 0o600, st_uid=0)
+        obj = watch.Watch(SimpleNamespace(config=self.path, hot_switch=True, apply=True, socket=sock,
+                                          bin_dir=self.path.parent))
+        self.addCleanup(obj.pool.shutdown)
+        peer = dict(id=1, endpoint='192.0.2.1:18020')
+        cfg = dict(local_id=2, listen_ports=[10001, 10002], pin_spoke_tx=True, peers=[peer])
+        status = dict(schema_version=1, local_id=2, pin_spoke_tx=True, listen_port=10001,
+                      started_ns=125, tun='snr0', peers=[dict(peer, local_port=10001)])
+        for override in ({}, dict(standby_port=10003), dict(standby_port=10002, pin_spoke_tx=False)):
+            command.return_value = json.dumps(dict(status, **override))
+            with self.assertRaises(ValueError):
+                obj.status(cfg)
+        command.return_value = json.dumps(dict(status, standby_port=10002))
+        self.assertEqual(obj.status(cfg)['standby_port'], 10002)
+        self.assertIsNone(obj.journal.pending)
+
+    def test_hot_rollback_reconciles_lost_reply(self):
+        obj = self.watcher()
+        obj.args.hot_switch = True
+        obj.status = Mock(side_effect=[self.live, dict(self.live, peers=[dict(tx_packets=11)]),
+                                       dict(self.live, listen_port=10002), self.live])
+        obj.switch = Mock(side_effect=[OSError, None])
+        self.assertEqual('rolled_back', obj.recover(self.before, self.live))
+        self.assertEqual(self.path.read_bytes(), self.before)
+        obj.restart.assert_not_called()
+        self.assertEqual(obj.switch.call_count, 2)
+        self.assertIsNone(obj.journal.pending)
+
+    def test_interrupted_hot_switch_refuses_restart_mode(self):
+        obj = self.watcher()
+        obj.journal.prepare(self.before, self.after, hot=True)
+        watch.replace(self.path, self.after)
+        with self.assertRaises(ValueError):
+            obj.rollback()
+        obj.restart.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), self.after)
+        obj.args.hot_switch = True
+        obj.status = Mock(return_value=self.live)
+        obj.switch = Mock()
+        obj.rollback()
+        obj.switch.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), self.before)
 
     def test_restart_failure_restores_config(self):
         obj = self.watcher()

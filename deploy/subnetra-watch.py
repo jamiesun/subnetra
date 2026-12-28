@@ -88,10 +88,10 @@ class Journal:
         replace(self.file, json.dumps(state).encode())
         self.pending = pending
 
-    def prepare(self, before, after):
+    def prepare(self, before, after, hot=False):
         require(not self.pending and time.time() >= self.until)
         self.until = time.time() + COOLDOWN
-        self.save(dict(old=digest(before), new=digest(after), restoring=False))
+        self.save(dict(old=digest(before), new=digest(after), restoring=False, hot=hot))
 
     def rollback(self, restart, validate=None):
         p = self.pending
@@ -148,14 +148,17 @@ def command(argv, **kwargs):
                   stdin=sp.DEVNULL, **kwargs).stdout
 
 
-def ping(tun, address):
+def ping(tun, address, fast=False, integer_ping=False):
     # Darwin waits one send interval before its final reply window, even
     # with -c 1. Shorten that interval without sending more packets per probe.
-    flags = (['-b', tun, '-i', '0.02', '-W', '700'] if sys.platform == 'darwin'
-             else ['-I', tun, '-W', '0.7'])
+    if sys.platform == 'darwin':
+        flags = ['-b', tun, '-i', '0.02', '-W', '250' if fast else '700']
+    else:
+        window = '0.25' if fast else '0.7'
+        flags = ['-I', tun, '-W', '1' if integer_ping else window]
     # On macOS, waiting on pipe EOF avoids timed waitpid polling after ping
     # exits. Output is bounded by -c 1 and never interpreted as a reply.
-    output = sp.PIPE if sys.platform == 'darwin' else sp.DEVNULL
+    output = sp.PIPE if fast or sys.platform == 'darwin' else sp.DEVNULL
     result = sp.run(['ping', '-n', '-c', '1', *flags, address], timeout=2,
                     stdout=output, stderr=sp.DEVNULL)
     # Tool/config errors must never be counted as lost replies.
@@ -163,7 +166,9 @@ def ping(tun, address):
     return result.returncode == 0
 
 
-def poll_delay(state, elapsed):
+def poll_delay(state, elapsed, fast=False):
+    if fast and state in ('healthy', 'suspect'):
+        return max(0, 0.25 - elapsed)
     if sys.platform == 'darwin' and state in ('healthy', 'suspect'):
         # A missed pair already took longer than the sampling period.
         return max(0, 0.5 - elapsed)
@@ -179,15 +184,22 @@ class Watch:
         self.evidence = {}
         self.first_miss = None
 
-    def status(self, config):
+    @property
+    def hot(self):
+        return getattr(self.args, 'hot_switch', False)
+
+    def status(self, config, reconcile=False):
         info = self.args.socket.lstat()
         require(stat.S_ISSOCK(info.st_mode) and info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o600)
         raw = command([self.args.bin_dir/'subnetra', 'status', '--json'],
                       env=dict(os.environ, SUBNETRA_SOCK=str(self.args.socket)))
         s = json.loads(raw)
         require(s['schema_version'] == 1 and s['local_id'] == config['local_id']
-                and s['started_ns'] > 0 and s['listen_port'] == config['listen_ports'][0]
+                and s['started_ns'] > 0 and (reconcile or s['listen_port'] == config['listen_ports'][0])
                 and len(s['peers']) == 1 and s['tun'])
+        if self.hot:
+            ports = config['listen_ports']
+            require(len(ports) == 2 and {s['listen_port'], s.get('standby_port')} == set(ports))
         if self.args.apply:
             require(s.get('pin_spoke_tx') is True and config.get('pin_spoke_tx') is True)
         p = s['peers'][0]
@@ -199,7 +211,8 @@ class Watch:
         command([self.args.bin_dir/'subnetrad', '--check', '--config', file])
 
     def probes(self, status):
-        jobs = [self.pool.submit(ping, status['tun'], target) for target in self.args.target]
+        jobs = [self.pool.submit(ping, status['tun'], target, self.args.fast_probes,
+                                 self.args.linux_integer_ping) for target in self.args.target]
         return tuple(job.result() for job in jobs)
 
     def witness(self, config):
@@ -216,6 +229,27 @@ class Watch:
         command([self.args.restart_hook])
         return self.status(config)
 
+    def switch(self, current, target):
+        require(current['standby_port'] == target)
+        reply = command([self.args.bin_dir/'subnetra', 'port', 'switch', str(current['started_ns']),
+                         str(current['listen_port']), str(target)],
+                        env=dict(os.environ, SUBNETRA_SOCK=str(self.args.socket)))
+        require(reply == b'switched\n')
+
+    def restore_port(self):
+        # The reply may have been lost, or the daemon may have booted from
+        # either side of the atomic rename. Reconcile before sending a command.
+        cfg = json.loads(read_private(self.args.config))
+        live = self.status(cfg, reconcile=True)
+        target = cfg['listen_ports'][0]
+        if live['listen_port'] != target:
+            self.switch(live, target)
+            self.status(cfg)
+
+    def rollback(self):
+        require(self.journal.pending.get('hot', False) == self.hot)
+        self.journal.rollback(self.restore_port if self.hot else self.restart, self.validate)
+
     def recover(self, raw, before):
         cfg = json.loads(raw)
         candidate = swap_ports(raw)
@@ -230,15 +264,21 @@ class Watch:
             require(final['started_ns'] == live['started_ns'] and final['tun'] == live['tun']
                     and final['peers'][0]['tx_packets'] > live['peers'][0]['tx_packets'])
             require(read_private(self.args.config) == raw)
-            self.journal.prepare(raw, candidate)
+            self.journal.prepare(raw, candidate, hot=self.hot)
 
         recheck_start = time.monotonic()
         try:
             replace(self.args.config, candidate, raw, check)
             restart_start = time.monotonic()
-            active = self.restart()
+            if self.hot:
+                updated = json.loads(candidate)
+                self.switch(before, updated['listen_ports'][0])
+                active = self.status(updated)
+                require(active['started_ns'] == before['started_ns'] and active['tun'] == before['tun'])
+            else:
+                active = self.restart()
+                require(active['started_ns'] != before['started_ns'])
             verify_start = time.monotonic()
-            require(active['started_ns'] != before['started_ns'])
             require(all(self.probes(active)))
             verified = self.status(json.loads(candidate))
             require(verified['started_ns'] == active['started_ns'] and
@@ -249,13 +289,14 @@ class Watch:
         except ERRORS:
             if not self.journal.pending:
                 return 'cancelled'
-            self.journal.rollback(self.restart, self.validate)
+            self.rollback()
             return 'rolled_back'
         self.journal.save(None)
         self.evidence = dict(old_port=before['listen_port'], port=active['listen_port'],
                              tx=verified['peers'][0]['tx_packets'], rx=verified['peers'][0]['rx_packets'],
                              recheck_ms=round(1000 * (restart_start - recheck_start)),
-                             restart_ms=round(1000 * (verify_start - restart_start)),
+                             restart_ms=0 if self.hot else round(1000 * (verify_start - restart_start)),
+                             switch_ms=round(1000 * (verify_start - restart_start)) if self.hot else 0,
                              verify_ms=round(1000 * (time.monotonic() - verify_start)))
         return 'recovered'
 
@@ -300,7 +341,12 @@ def main():
     parser.add_argument('--bin-dir', type=Path, default=Path('/usr/local/bin'))
     parser.add_argument('--target', required=True, nargs=2, metavar=('FIRST', 'SECOND'))
     parser.add_argument('--witness-port', required=True, type=int)
-    parser.add_argument('--restart-hook', type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--restart-hook', type=Path)
+    mode.add_argument('--hot-switch', action='store_true', help='Use the live two-port UDS command')
+    timing = parser.add_mutually_exclusive_group()
+    timing.add_argument('--linux-integer-ping', action='store_true', help='Use -W 1 on older Linux ping')
+    timing.add_argument('--fast-probes', action='store_true', help='250 ms probes for low-latency paths')
     parser.add_argument('--apply', action='store_true', help='Enable validated recovery and rollback')
     args = parser.parse_args()
     require(os.geteuid() == 0 and 0 < args.witness_port <= 65535 and len(set(args.target)) == 2)
@@ -313,7 +359,9 @@ def main():
     for exe in (args.bin_dir/'subnetra', args.bin_dir/'subnetrad'):
         binary = exe.lstat()
         require(stat.S_ISREG(binary.st_mode) and binary.st_uid == 0 and not binary.st_mode & 0o022)
-    if args.apply:
+    require(not args.fast_probes or args.hot_switch)
+    require(not args.linux_integer_ping or sys.platform == 'linux')
+    if args.apply and not args.hot_switch:
         require(args.restart_hook and args.restart_hook.is_absolute())
         hook = args.restart_hook.lstat()
         require(stat.S_ISREG(hook.st_mode) and hook.st_uid == 0 and not hook.st_mode & 0o022)
@@ -323,7 +371,7 @@ def main():
     watcher = Watch(args)
     if watcher.journal.pending:
         require(args.apply)
-        watcher.journal.rollback(watcher.restart, watcher.validate)
+        watcher.rollback()
         event('interrupted_rollback')
     last = None
     while True:
@@ -339,7 +387,7 @@ def main():
         if state != last:
             event(state, **watcher.evidence)
             last = state
-        time.sleep(poll_delay(state, time.monotonic() - start))
+        time.sleep(poll_delay(state, time.monotonic() - start, args.fast_probes))
 
 
 if __name__ == '__main__':

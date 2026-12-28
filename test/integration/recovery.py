@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import selectors
 import shutil
 import subprocess as sp
 import sys
@@ -126,6 +127,9 @@ def exercise():
         denied = sp.run(nobody + ['env', f'SUBNETRA_SOCK={work}/2.sock', client,
                                   'status', '--json'], capture_output=True)
         assert denied.returncode == 1 and b'subnetra:' in denied.stderr
+        denied = sp.run(nobody + ['env', f'SUBNETRA_SOCK={work}/2.sock', client, 'port', 'switch',
+                                  str(status(2)['started_ns']), '18020', '18023'], capture_output=True)
+        assert denied.returncode == 1 and status(2)['listen_port'] == 18020
     assert config.read_bytes() == original
     log = work/'events'
 
@@ -147,6 +151,130 @@ while True: s.accept()[0].close()'''))
         assert server.poll() is None
         return server
 
+    def hot_trial(trial):
+        before = status(2)
+        pid = (work/'2.pid').read_text()
+        link = ns(2, 'ip', '-o', 'link', 'show', 'snr0')
+        route = ns(2, 'ip', 'route', 'show', 'dev', 'snr0')
+        snapshot = run(*link), run(*route)
+        state = work/'2.json.watch.json'
+        def unchanged():
+            assert status(2)['started_ns'] == before['started_ns']
+            assert (work/'2.pid').read_text() == pid and snapshot == (run(*link), run(*route))
+        def switch(i, epoch, old, new, ok=False):
+            result = sp.run(ns(i, 'env', f'SUBNETRA_SOCK={work}/{i}.sock', bin_dir/'subnetra',
+                               'port', 'switch', str(epoch), str(old), str(new)), capture_output=True, timeout=3)
+            assert result.returncode == (0 if ok else 1)
+            assert result.stdout.strip() == (b'switched' if ok else b'rejected')
+        assert before['standby_port'] == 18023
+        switch(1, status(1)['started_ns'], 18020, 18023)
+        switch(2, before['started_ns'] - 1, 18020, 18023)
+        switch(2, before['started_ns'], 18020, 18024)
+        assert status(2)['listen_port'] == 18020
+        tcp = witness()
+        # Keep the same overlay TCP socket alive across the fault.
+        server = start(*ns(3, 'python3', '-u', '-c', """import socket
+with socket.socket() as s:
+ s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+ s.bind(('10.0.0.3', 15555))
+ s.listen()
+ print('ready')
+ c,_=s.accept()
+ while data:=c.recv(32): c.sendall(data)
+"""), stdout=sp.PIPE)
+        def read_line(child):
+            with selectors.DefaultSelector() as sel:
+                sel.register(child.stdout, selectors.EVENT_READ)
+                assert sel.select(6), 'TCP stream timed out'
+            return child.stdout.readline()
+        assert read_line(server).strip() == b'ready'
+        client = start(*ns(2, 'python3', '-u', '-c', """import socket,sys
+with socket.create_connection(('10.0.0.3',15555),4) as s:
+ for line in sys.stdin.buffer:
+  s.sendall(line)
+  sys.stdout.buffer.write(s.recv(len(line),socket.MSG_WAITALL))
+"""), stdin=sp.PIPE, stdout=sp.PIPE)
+        def echo(line):
+            client.stdin.write(line)
+            client.stdin.flush()
+            assert read_line(client) == line
+        echo(b'before\n')
+        cmd = watcher[:-3] + ['--hot-switch', '--fast-probes', '--apply']
+        def begin_hot():
+            with log.open('w') as f:
+                child = start(*cmd, stdout=f)
+            wait(lambda: 'healthy' in log.read_text())
+            return child
+        observer = None
+        if os.getenv('SUBNETRA_TEST_EBPF') == '1':
+            observer = start(*ns(2, prefix/'tools/subnetra-ebpf', 'wan', '18020', '18023',
+                                 '--remote', '10.50.1.1:18020'), stdout=sp.PIPE, bufsize=0)
+            def sample():
+                with selectors.DefaultSelector() as sel:
+                    sel.register(observer.stdout, selectors.EVENT_READ)
+                    assert sel.select(4), 'no TCX sample'
+                return json.loads(observer.stdout.readline())['ports']
+            sample()
+            assert ping(2, 3)
+            old, new = sample()
+            assert old['rx_packets'] and old['tx_packets'] and not new['tx_packets']
+        proc = begin_hot()
+        inbound = start(*ns(3, 'ping', '-i', '0.02', '-w', '8', '10.0.0.2'), stdout=sp.DEVNULL)
+        time.sleep(trial * 0.075)
+        t0 = time.monotonic()
+        nft('table ip hot { chain input { type filter hook input priority 0; ip saddr 10.50.1.2 udp sport 18020 drop; }; }')
+        wait(lambda: 'suspect' in log.read_text())
+        echo(b'during\n')
+        wait(lambda: 'recovered' in log.read_text())
+        assert ping(2, 4) and ping(3, 2)
+        print(f'PASS: hot recovery with TCP echo and verified round trips in {time.monotonic()-t0:.3f}s')
+        unchanged()
+        assert status(2)['peers'][0]['tx_packets'] > before['peers'][0]['tx_packets']
+        assert status(2)['standby_port'] == 18020 and status(2)['listen_port'] == 18023
+        assert json.loads(config.read_bytes())['listen_ports'] == [18023, 18020]
+        assert json.loads(state.read_bytes())['pending'] is None
+        if observer:
+            for _ in range(4):
+                old, new = sample()
+                if new['rx_packets'] and new['tx_packets']:
+                    break
+            assert new['rx_packets'] and new['tx_packets'], new
+            assert new['last_tx_ns'] > old['last_tx_ns']
+            observer.kill()
+            observer.wait(timeout=2)
+            echo(b'after-detach\n')
+            unchanged()
+            print('PASS: live TCX port transition, same tunnel and TCP stream after observer exit')
+        switch(2, before['started_ns'], 18020, 18023)
+        for child in (proc, inbound, client, server):
+            child.terminate()
+            child.wait(timeout=3)
+        nft('flush chain ip hot input')
+        # Reset only the lab journal, then fail both paths during verification.
+        state.unlink()
+        baseline = config.read_bytes()
+        proc = begin_hot()
+        nft('add rule ip hot input ip saddr 10.50.1.2 udp sport { 18020, 18023 } drop')
+        wait(lambda: 'rolled_back' in log.read_text())
+        unchanged()
+        assert config.read_bytes() == baseline and status(2)['listen_port'] == 18023
+        assert json.loads(state.read_bytes())['pending'] is None
+        nft('delete table ip hot')
+        wait(lambda: ping(2, 3))
+        for child in (proc, tcp):
+            child.terminate()
+            child.wait(timeout=3)
+        state.unlink()
+        switch(2, before['started_ns'], 18023, 18020, ok=True)
+        config.write_bytes(original)
+        assert ping(2, 3) and ping(2, 4)
+        unchanged()
+        print('PASS: hot rollback, same PID, interface, route, stale command and role rejection')
+
+    # Vary the starting phase in repeated lab trials. Always run the legacy
+    # restart tests as well, regardless of the number of hot trials.
+    for trial in range(3):
+        hot_trial(trial)
     epoch = status(2)['started_ns']
     observer = begin(apply=False)
     witness_proc = witness()

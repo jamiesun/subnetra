@@ -145,6 +145,7 @@ pub const PeerRegistry = struct {
 
     role: config.Role = .manual,
     pin_spoke_tx: bool = false,
+    pinned_index: u1 = 0,
     lans: config.Lans = .{},
     peers: [MAX_PEERS]Peer = undefined,
     /// Dense SoA mirror of each peer's packed `(addr, port)` endpoint (`0` when
@@ -174,7 +175,7 @@ pub const PeerRegistry = struct {
     /// Keep learning authenticated remote endpoints and local RX sockets. Only
     /// a statically pinned spoke ignores the latter when selecting its TX port.
     pub fn txIndex(self: *const PeerRegistry, p: *const Peer) usize {
-        return if (self.pin_spoke_tx) 0 else p.rx_fd_index;
+        return if (self.pin_spoke_tx) self.pinned_index else p.rx_fd_index;
     }
 
     pub fn init(local_id: u32) PeerRegistry {

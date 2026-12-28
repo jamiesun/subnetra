@@ -11,6 +11,8 @@ that e2e must actually **run** — a skip is treated as a failure.
 # From the repo root on an isolated Linux host with full Git history:
 sudo env "PATH=$PATH" SUBNETRA_SOAK_SECS=600 bash scripts/release-gate.sh
 bash test/integration/sites.sh
+# For releases shipping the optional observer, run the gate with
+# SUBNETRA_TEST_EBPF=1 on a TCX-capable Linux test host.
 # Both commands must succeed. Also verify deployment-specific canaries.
 ```
 
@@ -105,6 +107,14 @@ management_overlay=pass
 
 `netns_e2e=pass` is mandatory for a release. If it is anything else (including
 `skipped`), the gate exits non-zero and the candidate must **not** be shipped.
+
+## Optional packages
+
+The spoke recovery archive contains the watcher, sample service and runbook.
+The Linux amd64 and arm64 `-ebpf` archives contain the separate static
+observer and [TCX runbook](ebpf.md). Standard daemon and container installs
+remain independent of TCX. Include both optional components in checksum and
+post-download verification.
 
 ## Pre-tag checklist
 
