@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
-"""Deterministic decision and crash-recovery tests without live networking."""
+"""Watcher decisions and crash recovery with private sockets and local loopback only."""
 import importlib.util
 import json
+import os
+import socket
+import stat
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import tempfile
 import unittest
@@ -67,6 +71,102 @@ class ProbeTiming(unittest.TestCase):
             self.assertTrue(watch.ping('test', '192.0.2.1', integer_ping=True))
             argv = run.call_args.args[0]
             self.assertEqual('1', argv[argv.index('-W') + 1])
+
+
+class MacProbes(unittest.TestCase):
+    def test_private_status_and_cleanup(self):
+        with tempfile.TemporaryDirectory(dir='/tmp') as folder, \
+                socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as daemon, \
+                ThreadPoolExecutor(1) as pool:
+            address = folder + '/daemon'
+            daemon.bind(address)
+            daemon.settimeout(2)
+            reply = b'{"schema_version":1}'
+            pending = pool.submit(watch.mac_status, Path(address))
+            request, client = daemon.recvfrom(1024)
+            self.assertEqual(request, b'status --json')
+            self.assertEqual(stat.S_IMODE(os.stat(client).st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(Path(client).parent.stat().st_mode), 0o700)
+            daemon.sendto(reply, client)
+            self.assertEqual(pending.result(), reply)
+            self.assertFalse(Path(client).parent.exists())
+            pending = pool.submit(watch.mac_status, Path(address))
+            _, client = daemon.recvfrom(1024)
+            with self.assertRaises(socket.timeout):
+                pending.result()
+            self.assertFalse(Path(client).parent.exists())
+
+    @patch.object(watch.socket, 'socket')
+    def test_private_status_rejects_wrong_sender_and_oversize(self, factory):
+        sock = factory.return_value.__enter__.return_value
+        sock.send.return_value = len(b'status --json')
+        for message, sender in [(b'{}', '/tmp/wrong'), (b'X'*65537, '/tmp/daemon')]:
+            sock.recvfrom.return_value = message, sender
+            with patch.object(watch.os, 'chmod'), self.assertRaises(ValueError):
+                watch.mac_status(Path('/tmp/daemon'))
+
+    @patch.object(watch.socket, 'if_nametoindex', return_value=7)
+    @patch.object(watch.socket, 'socket')
+    def test_echo_matches_only_current_request_and_interface(self, factory, index):
+        sock = factory.return_value.__enter__.return_value
+        sock.send.return_value = 24
+        ip = bytes([0x45]) + bytes(8) + bytes([1]) + bytes(2) + watch.socket.inet_aton('192.0.2.1') + bytes(4)
+
+        def replies():
+            sent = sock.send.call_args.args[0]
+            self.assertEqual(sent[:2], b'\x08\x00')
+            self.assertEqual(watch.icmp_checksum(sent), 0)
+            reply = b'\x00\x00\x00\x00' + sent[4:]
+            reply = reply[:2] + watch.icmp_checksum(reply).to_bytes(2, 'big') + reply[4:]
+            yield b''
+            yield ip + sent
+            yield ip + reply[:-1]
+            yield ip + bytes(len(reply))
+            yield ip + reply[:2] + bytes([reply[2] ^ 1]) + reply[3:]
+            yield ip[:12] + bytes(4) + ip[16:] + reply
+            yield ip + reply
+
+        sock.recv.side_effect = replies()
+        self.assertTrue(watch.mac_echo('utun7', '192.0.2.1', 0.11))
+        index.assert_called_once_with('utun7')
+        sock.setsockopt.assert_called_once_with(watch.socket.IPPROTO_IP, 25, 7)
+        sock.connect.assert_called_once_with(('192.0.2.1', 0))
+        self.assertEqual(sock.recv.call_count, 7)
+
+    @patch.object(watch.socket, 'if_nametoindex', return_value=7)
+    @patch.object(watch.socket, 'socket')
+    def test_only_receive_timeout_counts_as_loss(self, factory, index):
+        sock = factory.return_value.__enter__.return_value
+        sock.send.return_value = 24
+        sock.recv.side_effect = watch.socket.timeout
+        self.assertFalse(watch.mac_echo('utun7', '192.0.2.1', 0.11))
+        sock.recv.side_effect = OSError
+        with self.assertRaises(OSError):
+            watch.mac_echo('utun7', '192.0.2.1', 0.11)
+        sock.send.side_effect = watch.socket.timeout
+        with self.assertRaises(watch.socket.timeout):
+            watch.mac_echo('utun7', '192.0.2.1', 0.11)
+
+    @patch.object(watch.socket, 'if_nametoindex', return_value=7)
+    @patch.object(watch.socket, 'socket')
+    def test_unrelated_replies_do_not_extend_deadline(self, factory, index):
+        sock = factory.return_value.__enter__.return_value
+        sock.send.return_value = 24
+        sock.recv.return_value = b'other'
+        with patch.object(watch.time, 'monotonic', side_effect=[0, 0.01, 0.12]):
+            self.assertFalse(watch.mac_echo('utun7', '192.0.2.1', 0.11))
+        self.assertEqual(sock.recv.call_count, 1)
+
+    def test_mac_schedule(self):
+        for state in ('healthy', 'suspect', 'partial'):
+            self.assertAlmostEqual(watch.poll_delay(state, .08, mac=True), .02)
+            self.assertEqual(watch.poll_delay(state, .14, mac=True), 0)
+        for state in ('unavailable', 'cooldown', 'underlay_unknown'):
+            self.assertGreater(watch.poll_delay(state, .08, mac=True), .8)
+
+    @unittest.skipUnless(watch.sys.platform == 'darwin', 'macOS only')
+    def test_native_loopback_echo(self):
+        self.assertTrue(watch.mac_echo('lo0', '127.0.0.1', .25))
 
 
 class Decision(unittest.TestCase):
@@ -140,6 +240,78 @@ class Journal(unittest.TestCase):
         later = dict(self.live, peers=[dict(tx_packets=12)])
         obj.status = Mock(side_effect=[self.live, later])
         return obj
+
+    def mac_watcher(self):
+        cfg = dict(role='spoke', listen_ports=[10001, 10002], peers=[dict(endpoint='192.0.2.1:3000')],
+                   virtual_subnet='10.1.0.0/24', local_tun_ip='10.1.0.2/24')
+        self.path.write_text(json.dumps(cfg))
+        obj = watch.Watch(SimpleNamespace(config=self.path, hot_switch=True, mac_low_latency=True,
+                                          apply=True, target=['10.1.0.1', '10.1.0.3']))
+        self.addCleanup(obj.pool.shutdown)
+        obj.validate = Mock()
+        obj.restart = Mock(side_effect=AssertionError('must never restart'))
+        obj.witness = Mock(return_value=True)
+        port = 10001
+        packets = 0
+
+        def status(*args, **kwargs):
+            nonlocal packets
+            packets += 1
+            peer = dict(local_port=port, tx_packets=packets, rx_packets=packets, last_rx_port=port)
+            return dict(started_ns=123, tun='utun3', listen_port=port, peers=[peer])
+
+        def switch(before, target):
+            nonlocal port
+            self.assertEqual(before['listen_port'], port)
+            port = target
+
+        obj.status = Mock(side_effect=status)
+        obj.switch = Mock(side_effect=switch)
+        return obj
+
+    @patch.object(watch, 'event')
+    @patch.object(watch, 'mac_echo')
+    def test_mac_live_switch(self, echo, log):
+        obj = self.mac_watcher()
+        echo.return_value = True
+        self.assertEqual(obj.tick(), 'healthy')
+        obj.witness.assert_not_called()
+        echo.side_effect = lambda tun, target, window: window == .25
+        self.assertEqual([obj.tick() for _ in range(3)], ['suspect', 'suspect', 'recovered'])
+        self.assertEqual([c.args[-1] for c in echo.call_args_list], [.11]*8 + [.16]*2 + [.25]*2)
+        self.assertEqual(obj.witness.call_count, 4)
+        self.assertEqual(obj.switch.call_count, 1)
+        self.assertEqual(obj.evidence['restart_ms'], 0)
+        self.assertIsNone(obj.journal.pending)
+        self.assertEqual(json.loads(self.path.read_bytes())['listen_ports'], [10002, 10001])
+        echo.side_effect = None
+        self.assertEqual(obj.tick(), 'healthy')
+        echo.return_value = False
+        self.assertEqual([obj.tick() for _ in range(3)], ['suspect', 'suspect', 'cooldown'])
+        self.assertEqual(obj.switch.call_count, 1)
+
+    @patch.object(watch, 'event')
+    def test_mac_late_reply_and_witness_loss_cancel(self, log):
+        for final_witness in (False, True):
+            obj = self.mac_watcher()
+            original = self.path.read_bytes()
+            obj.probes = Mock(side_effect=[(True, True)] + [(False, False)]*3 + [(final_witness, False)])
+            obj.witness.side_effect = [True, True, True, final_witness]
+            self.assertEqual([obj.tick() for _ in range(4)], ['healthy', 'suspect', 'suspect', 'cancelled'])
+            self.assertEqual(self.path.read_bytes(), original)
+            self.assertFalse(obj.journal.file.exists())
+            obj.switch.assert_not_called()
+
+    @patch.object(watch, 'event')
+    def test_mac_verify_failure_restores_live_port(self, log):
+        obj = self.mac_watcher()
+        original = self.path.read_bytes()
+        obj.probes = Mock(side_effect=[(True, True)] + [(False, False)]*4 + [(False, True)])
+        self.assertEqual([obj.tick() for _ in range(4)], ['healthy', 'suspect', 'suspect', 'rolled_back'])
+        self.assertEqual([c.args[1] for c in obj.switch.call_args_list], [10002, 10001])
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertIsNone(obj.journal.pending)
+        self.assertGreater(obj.journal.until, watch.time.time())
 
     def test_detection_clock_excludes_an_interrupted_streak(self):
         obj = self.watcher()

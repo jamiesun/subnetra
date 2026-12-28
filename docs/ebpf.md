@@ -11,8 +11,8 @@ Use a little-endian Linux host with [TCX](https://docs.ebpf.io/linux/program-typ
 (Linux 6.6 or newer with the relevant kernel features enabled) and permission
 to load BPF programs and attach them to the selected interface. An older
 kernel or restricted container may refuse even a root process. Keep the
-daemon's permissions unchanged. Extract the separate `subnetra-v0.15.0-linux-amd64-ebpf.tar.gz` or
-`subnetra-v0.15.0-linux-arm64-ebpf.tar.gz` archive. Check the release
+daemon's permissions unchanged. Extract the separate `subnetra-v0.15.1-linux-amd64-ebpf.tar.gz` or
+`subnetra-v0.15.1-linux-arm64-ebpf.tar.gz` archive. Check the release
 checksums first. Run `sudo ./subnetra-ebpf eth0 18020 18023` inside the
 extracted directory after choosing your interface and ports. To build
 from source, use Zig 0.17.0.
