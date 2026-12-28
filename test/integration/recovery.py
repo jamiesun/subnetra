@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import subprocess as sp
 import sys
 import tempfile
@@ -109,9 +110,22 @@ def exercise():
                  work/'2.sock', '--target', '10.0.0.3', '10.0.0.4', '--witness-port', '15432',
                  '--restart-hook', work/'start2', '--apply')
     nobody = ['setpriv', '--reuid=65534', '--regid=65534', '--clear-groups']
-    assert sp.call(nobody + watcher[4:], stdout=sp.DEVNULL) == 1
-    assert sp.call(nobody + ['env', f'SUBNETRA_SOCK={work}/2.sock', bin_dir/'subnetra',
-                             'status', '--json'], stderr=sp.DEVNULL) != 0
+    # A private checkout can block the interpreter before the watcher runs.
+    # Stage only public executables, leaving the config and socket private.
+    with tempfile.TemporaryDirectory(dir='/tmp') as directory:
+        public = Path(directory)
+        script = public/tool.name
+        client = public/'subnetra'
+        shutil.copyfile(tool, script)
+        shutil.copyfile(bin_dir/'subnetra', client)
+        script.chmod(0o644)
+        client.chmod(0o755)
+        public.chmod(0o711)
+        denied = sp.run(nobody + ['python3', '-I', script, *watcher[7:]], capture_output=True)
+        assert denied.returncode == 1 and json.loads(denied.stdout)['event'] == 'blocked'
+        denied = sp.run(nobody + ['env', f'SUBNETRA_SOCK={work}/2.sock', client,
+                                  'status', '--json'], capture_output=True)
+        assert denied.returncode == 1 and b'subnetra:' in denied.stderr
     assert config.read_bytes() == original
     log = work/'events'
 

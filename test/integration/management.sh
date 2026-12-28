@@ -271,11 +271,12 @@ json_assert "not d['peers'][1]['endpoint_known']"
 start_ms=$(now_ms)
 became_ready=0
 while [ "$(( $(now_ms) - start_ms ))" -lt 22000 ]; do
-    if json_assert "d['peers'][1]['endpoint_known'] and d['counters']['keepalive_rx'] > 0" 2>/dev/null; then became_ready=1; break; fi
+    # Spoke timers are independent. The final relay ping needs both return paths.
+    if json_assert "all(p['endpoint_known'] for p in d['peers']) and d['counters']['keepalive_rx'] >= 2" 2>/dev/null; then became_ready=1; break; fi
     sleep .2
 done
-[ "$became_ready" -eq 1 ] || die 'idle spoke keepalive did not restore the return path'
-echo "management e2e: idle keepalive restored endpoint in $(( $(now_ms) - start_ms )) ms"
+[ "$became_ready" -eq 1 ] || die 'idle spoke keepalives did not restore both return paths'
+echo "management e2e: idle keepalives restored both endpoints in $(( $(now_ms) - start_ms )) ms"
 ns "$B" ping -q -c1 -W1 10.70.0.2 >/dev/null
 
 if [[ -n $OLD ]]; then
